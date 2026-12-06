@@ -14,6 +14,16 @@ Any Scruple operator can run this standalone service alongside a local `scruple 
   - `GET /api/v1/stats`, `/api/v1/blocks`, `/api/v1/payouts`, `/api/v1/miner/<address>`
   - `GET /healthz`
 
+## Building
+
+```bash
+git clone https://github.com/TekkadanPlays/scruple-pool
+cd scruple-pool
+cargo build --release
+```
+
+*(Depends on `scruple` implementing `scruple-pool-v1` and is compatible with `scruple mine --pool` and `scruple-gui`.)*
+
 ## Running with `scruple node`
 
 ```bash

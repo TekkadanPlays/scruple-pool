@@ -52,6 +52,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
             peers_file: None,
             max_inbound: None,
             no_announce: true,
+            seed_mode: false,
         },
     );
 
