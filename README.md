@@ -1,0 +1,43 @@
+# scruple-pool
+
+Headless pure-Rust PPLNS mining pool coordinator for [Scruple (`XSL` / `℈`)](https://scruple.money), implementing the open `scruple-pool-v1` JSON-over-WebSocket protocol.
+
+Any Scruple operator can run this standalone service alongside a local `scruple node` to host a public or private mining pool with zero web-framework lock-in.
+
+## Features
+
+- **Zero duplicate work:** Every connected worker receives a disjoint 40-bit nonce slice (`slot << 40`) on each `get_block_template` job.
+- **Light-mode RandomX verification (~256 MB RAM):** Shares are verified out-of-band before credit, and full-target solutions immediately call `submit_block` on your node.
+- **PPLNS & automatic batch payouts:** Once a block hits coinbase maturity (`24` blocks on Mainnet), rewards distribute pro-rata across recent shares minus optional `--fee-bps`, paying out automatically in multi-output SQIsign transactions.
+- **Public REST API + Stratum-lite WebSocket (`ws://` / `wss://`):**
+  - `GET /ws` and `GET /ws/pool` — `scruple-pool-v1` WebSocket endpoint
+  - `GET /api/v1/stats`, `/api/v1/blocks`, `/api/v1/payouts`, `/api/v1/miner/<address>`
+  - `GET /healthz`
+
+## Running with `scruple node`
+
+```bash
+# 1. Start a local Scruple node (cookie auth enabled automatically)
+scruple node --network mainnet --data-dir ./node-data --prune 2000
+
+# 2. Start scruple-pool
+scruple-pool \
+  --network mainnet \
+  --listen 0.0.0.0:8334 \
+  --data-dir ./pool-data \
+  --node-rpc 127.0.0.1:18332 \
+  --rpc-cookie ./node-data/.cookie \
+  --pool-name "Community Scruple Pool" \
+  --fee-bps 100 \
+  --fee-address xsl1...
+```
+
+## Connecting Miners
+
+CLI:
+
+```bash
+scruple mine --pool wss://your-pool.example/ws --to xsl1... --threads 8 --full-mem
+```
+
+GUI (`scruple-gui`): switch the Overview Miner toggle to **Pool Mining**, click **+ Add Pool**, and paste your `wss://.../ws` endpoint.

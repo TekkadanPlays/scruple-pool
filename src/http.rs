@@ -1,0 +1,281 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use scruple::crypto::parse_address_for_network;
+use scruple::pool::{PoolClientMsg, PoolServerMsg, PROTOCOL_VERSION};
+use scruple::pow::difficulty_to_target;
+
+use crate::coordinator::{now_unix_secs, BlockTemplateJob, PoolCoordinator};
+
+const MAX_WS_MSG_BYTES: usize = 16 * 1024;
+
+pub fn build_router(coord: Arc<PoolCoordinator>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/ws", get(ws_handler))
+        .route("/ws/pool", get(ws_handler))
+        .route("/api/v1/stats", get(stats_handler))
+        .route("/api/v1/blocks", get(blocks_handler))
+        .route("/api/v1/payouts", get(payouts_handler))
+        .route("/api/v1/miner/{address}", get(miner_handler))
+        .with_state(coord)
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok\n")
+}
+
+async fn stats_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
+    Json(coord.stats_snapshot())
+}
+
+async fn blocks_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
+    Json(coord.recent_blocks(50))
+}
+
+async fn payouts_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
+    Json(coord.recent_payouts(50))
+}
+
+async fn miner_handler(
+    State(coord): State<Arc<PoolCoordinator>>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    Json(coord.lookup_miner(address.trim()))
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(coord): State<Arc<PoolCoordinator>>,
+) -> impl IntoResponse {
+    let ip = addr.ip().to_string();
+    if !coord.try_acquire_ip_slot(&ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pool connections from IP",
+        )
+            .into_response();
+    }
+    ws.max_message_size(MAX_WS_MSG_BYTES)
+        .max_frame_size(MAX_WS_MSG_BYTES)
+        .on_upgrade(move |socket| handle_worker_socket(socket, coord, ip))
+}
+
+fn job_to_server_msg(
+    job: &BlockTemplateJob,
+    share_difficulty: u64,
+    nonce_start: u64,
+    nonce_end: u64,
+    clean_jobs: bool,
+) -> PoolServerMsg {
+    let share_target = difficulty_to_target(share_difficulty.max(1));
+    PoolServerMsg::Job {
+        job_id: job.job_id.clone(),
+        height: job.height,
+        header_hex: hex::encode(job.block.header.to_bytes()),
+        seed_hash: hex::encode(job.seed),
+        network_target_bits: job.block.header.target_bits,
+        share_target_hex: hex::encode(share_target.to_be_bytes()),
+        share_difficulty: share_difficulty.max(1),
+        nonce_start,
+        nonce_end,
+        clean_jobs,
+    }
+}
+
+async fn send_json(ws: &mut WebSocket, msg: &PoolServerMsg) -> bool {
+    let Ok(txt) = serde_json::to_string(msg) else {
+        return false;
+    };
+    ws.send(Message::Text(txt.into())).await.is_ok()
+}
+
+async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip: String) {
+    struct IpGuard(Arc<PoolCoordinator>, String);
+    impl Drop for IpGuard {
+        fn drop(&mut self) {
+            self.0.release_ip_slot(&self.1);
+        }
+    }
+    let _ip_guard = IpGuard(Arc::clone(&coord), ip);
+
+    // Wait up to 10s for initial `Hello`.
+    let hello = match tokio::time::timeout(Duration::from_secs(10), ws.recv()).await {
+        Ok(Some(Ok(Message::Text(txt)))) => serde_json::from_str::<PoolClientMsg>(&txt).ok(),
+        _ => None,
+    };
+
+    let Some(PoolClientMsg::Hello {
+        protocol,
+        address,
+        worker,
+        agent,
+        reported_hps,
+    }) = hello
+    else {
+        let _ = send_json(
+            &mut ws,
+            &PoolServerMsg::Error {
+                code: "invalid_hello".into(),
+                message: "first frame must be scruple-pool-v1 `hello`".into(),
+            },
+        )
+        .await;
+        return;
+    };
+
+    if protocol != PROTOCOL_VERSION {
+        let _ = send_json(
+            &mut ws,
+            &PoolServerMsg::Error {
+                code: "unsupported_protocol".into(),
+                message: format!("expected `{PROTOCOL_VERSION}`, got `{protocol}`"),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let addr_trimmed = address.trim().to_owned();
+    if let Err(e) = parse_address_for_network(&addr_trimmed, coord.config.network) {
+        let _ = send_json(
+            &mut ws,
+            &PoolServerMsg::Error {
+                code: "invalid_address".into(),
+                message: format!("invalid reward address for {:?}: {e}", coord.config.network),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let worker_state = coord.register_worker(
+        addr_trimmed.clone(),
+        if worker.trim().is_empty() {
+            "default".into()
+        } else {
+            worker.trim().to_owned()
+        },
+        agent,
+        reported_hps,
+    );
+    let worker_id = worker_state.worker_id.clone();
+
+    struct WorkerGuard(Arc<PoolCoordinator>, String);
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            self.0.unregister_worker(&self.1);
+        }
+    }
+    let _w_guard = WorkerGuard(Arc::clone(&coord), worker_id.clone());
+
+    let welcome = PoolServerMsg::Welcome {
+        protocol: PROTOCOL_VERSION.to_string(),
+        pool_name: coord.config.pool_name.clone(),
+        network: format!("{:?}", coord.params.network).to_lowercase(),
+        fee_bps: coord.config.fee_bps,
+        maturity: coord.params.coinbase_maturity,
+        min_payout_grains: coord.config.min_payout_grains,
+        worker_id: worker_id.clone(),
+        share_difficulty: worker_state.share_difficulty,
+    };
+    if !send_json(&mut ws, &welcome).await {
+        return;
+    }
+
+    if let Some(job) = coord.current_job() {
+        let (ns, ne) = worker_state.nonce_range();
+        let jmsg = job_to_server_msg(&job, worker_state.share_difficulty, ns, ne, true);
+        if !send_json(&mut ws, &jmsg).await {
+            return;
+        }
+    }
+
+    let mut job_rx = coord.job_tx.subscribe();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(60));
+
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => {
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            ev = job_rx.recv() => {
+                match ev {
+                    Ok(bw) => {
+                        if let Some(job) = coord.current_job() {
+                            if let Some(cur_w) = coord.worker_state(&worker_id) {
+                                let (ns, ne) = cur_w.nonce_range();
+                                let msg = job_to_server_msg(&job, cur_w.share_difficulty, ns, ne, bw.clean_jobs);
+                                if !send_json(&mut ws, &msg).await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            incoming = ws.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(cmsg) = serde_json::from_str::<PoolClientMsg>(&txt) else {
+                            continue;
+                        };
+                        match cmsg {
+                            PoolClientMsg::Hello { .. } => {}
+                            PoolClientMsg::Ping { ts, reported_hps } => {
+                                coord.update_worker_hps(&worker_id, reported_hps);
+                                let stats = coord.stats_snapshot();
+                                let acct = coord.ledger.get_miner(&addr_trimmed).ok().flatten().unwrap_or_default();
+                                let pong = PoolServerMsg::Pong {
+                                    ts: if ts == 0 { now_unix_secs() } else { ts },
+                                    pool_hps: stats.pool_hashrate_hps,
+                                    workers: stats.active_workers,
+                                    pending_grains: acct.pending_grains,
+                                };
+                                if !send_json(&mut ws, &pong).await {
+                                    break;
+                                }
+                            }
+                            PoolClientMsg::Submit { req_id, job_id, nonce, hash_hex: _, reported_hps } => {
+                                let out = coord.handle_submit_share(&worker_id, &job_id, nonce, reported_hps).await;
+                                let ack = PoolServerMsg::ShareAck {
+                                    req_id,
+                                    accepted: out.accepted,
+                                    block_found: out.block_found,
+                                    share_difficulty: out.share_difficulty,
+                                    pending_grains: out.account.pending_grains,
+                                    paid_grains: out.account.paid_grains,
+                                    accepted_shares: out.account.accepted_shares,
+                                    rejected_shares: out.account.rejected_shares,
+                                    reason: out.reason,
+                                };
+                                if !send_json(&mut ws, &ack).await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}

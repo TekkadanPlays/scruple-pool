@@ -1,0 +1,199 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use scruple::chain::ChainState;
+use scruple::crypto::format_address_bech32m;
+use scruple::p2p::{NodeContext, NodeContextConfig};
+use scruple::params::{Network, NetworkParams};
+use scruple::pool::{run_pool_miner, PoolMineConfig};
+use scruple::pow::RandomXEngine;
+use scruple::rpc::{call_rpc, start_rpc};
+use scruple::wallet::Wallet;
+use scruple_pool::config::PoolConfig;
+use scruple_pool::coordinator::PoolCoordinator;
+use scruple_pool::http::build_router;
+use scruple_pool::payouts::run_settlement_cycle;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    p.push(format!("scruple_pool_{tag}_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
+    let dir = temp_dir("e2e");
+    let node_dir = dir.join("node");
+    let pool_dir = dir.join("pool");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    std::fs::create_dir_all(&pool_dir).unwrap();
+
+    let params = NetworkParams::for_network(Network::Devnet);
+    let chain = ChainState::new_in_memory(params);
+    let ctx = NodeContext::new_with_config(
+        chain,
+        NodeContextConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            initial_peers: Vec::new(),
+            external_addr: None,
+            dns_seeds: Vec::new(),
+            peers_file: None,
+            max_inbound: None,
+            no_announce: true,
+        },
+    );
+
+    let rpc_addr = free_addr();
+    let cookie = start_rpc(Arc::clone(&ctx), rpc_addr.clone(), &node_dir).unwrap();
+    let cookie_path = node_dir.join(".cookie");
+
+    let (miner_wallet, _) = Wallet::create_new();
+    let miner_h = miner_wallet.keys[0].addr_hash().unwrap();
+    let miner_addr = format_address_bech32m(Network::Devnet, 1, &miner_h);
+
+    let (fountain_wallet, _) = Wallet::create_new();
+    let fountain_h = fountain_wallet.keys[0].addr_hash().unwrap();
+    let fountain_addr = format_address_bech32m(Network::Devnet, 1, &fountain_h);
+
+    let cfg = PoolConfig {
+        network: Network::Devnet,
+        listen: "127.0.0.1:0".into(),
+        data_dir: pool_dir.clone(),
+        node_rpc: rpc_addr.clone(),
+        rpc_cookie: Some(cookie_path),
+        pool_name: "Test Devnet Pool".into(),
+        fee_bps: 100, // 1% -> fountain_addr
+        fee_address: Some(fountain_addr.clone()),
+        fee_address_file: None,
+        min_payout_grains: 500_000,
+        pplns_shares: 100,
+        initial_share_diff: 2,
+        min_share_diff: 1,
+        target_share_secs: 5,
+        max_conns_per_ip: 16,
+        template_poll_ms: 250,
+        payout_interval_secs: 1,
+        wallet_passphrase: None,
+    };
+
+    let coord = PoolCoordinator::open(cfg).unwrap();
+    coord.refresh_template(true).await.unwrap();
+
+    let poll_coord = Arc::clone(&coord);
+    let poll_task = tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            t.tick().await;
+            let _ = poll_coord.refresh_template(false).await;
+        }
+    });
+
+    let router = build_router(Arc::clone(&coord));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Run real scruple WS pool miner on OS thread until >= 3 blocks are found on Devnet.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_m = Arc::clone(&stop);
+    let ws_url = format!("ws://{pool_addr}/ws");
+    let m_addr = miner_addr.clone();
+    let miner_thread = std::thread::spawn(move || {
+        let mcfg = PoolMineConfig::new(ws_url, m_addr, "test-rig", 1, false);
+        run_pool_miner(&mcfg, stop_m)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let stats = coord.stats_snapshot();
+        if stats.blocks_found >= 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pool miner to solve 3 devnet blocks (got {})",
+            stats.blocks_found
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let mine_stats = miner_thread.join().unwrap().unwrap();
+    assert!(mine_stats.accepted_shares >= 3);
+
+    // Run settlement cycle -> should mature at least block #1 (`height >= 1 + 2`) and broadcast payout!
+    run_settlement_cycle(&coord).await.unwrap();
+    let payouts = coord.recent_payouts(10);
+    assert!(
+        !payouts.is_empty(),
+        "expected batch payout transaction after Devnet coinbase maturity"
+    );
+
+    // Confirm the mempool payout transaction by mining 1 extra block directly on the node.
+    let mut pow = RandomXEngine::new();
+    {
+        let mut c = ctx.chain.lock().unwrap();
+        c.mine_one_block([0x99; 32], &mut pow).unwrap();
+    }
+
+    // Verify both miner and 1% fee recipient now hold real confirmed on-chain UTXOs!
+    let miner_utxos = call_rpc(
+        &rpc_addr,
+        "utxos",
+        serde_json::json!({ "addr_hashes": [hex::encode(miner_h)] }),
+        Some(&cookie),
+    )
+    .unwrap();
+    let fountain_utxos = call_rpc(
+        &rpc_addr,
+        "utxos",
+        serde_json::json!({ "addr_hashes": [hex::encode(fountain_h)] }),
+        Some(&cookie),
+    )
+    .unwrap();
+
+    let miner_sum: u64 = miner_utxos
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["utxo"]["output"]["amount"].as_u64().unwrap_or(0))
+        .sum();
+    let fountain_sum: u64 = fountain_utxos
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["utxo"]["output"]["amount"].as_u64().unwrap_or(0))
+        .sum();
+
+    assert!(
+        miner_sum > 90_000_000,
+        "miner expected ~99% of block reward, got {miner_sum}"
+    );
+    assert!(
+        (990_000..=1_000_000).contains(&fountain_sum),
+        "fee address expected ~1% (1,000,000 gr minus tiny proportional fee), got {fountain_sum}"
+    );
+
+    poll_task.abort();
+    server_task.abort();
+    ctx.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

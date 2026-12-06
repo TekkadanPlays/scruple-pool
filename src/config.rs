@@ -1,0 +1,99 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use scruple::params::Network;
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "scruple-pool",
+    version,
+    about = "Headless pure-Rust PPLNS mining pool coordinator for Scruple (XSL / ℈)"
+)]
+pub struct PoolConfig {
+    /// Network preset (`mainnet`, `testnet`, or `devnet`)
+    #[arg(long, env = "SCRUPLE_POOL_NETWORK", default_value = "mainnet")]
+    pub network: Network,
+
+    /// HTTP + WebSocket bind address (`GET /ws`, `GET /ws/pool`, `GET /api/v1/*`)
+    #[arg(long, env = "SCRUPLE_POOL_LISTEN", default_value = "0.0.0.0:8334")]
+    pub listen: String,
+
+    /// Pool state directory (`pool.redb`, `pool-wallet.json`, `pool-wallet.mnemonic`)
+    #[arg(long, env = "SCRUPLE_POOL_DATA_DIR", default_value = "./pool-data")]
+    pub data_dir: PathBuf,
+
+    /// Scruple node JSON-RPC host:port
+    #[arg(long, env = "SCRUPLE_POOL_NODE_RPC", default_value = "127.0.0.1:18332")]
+    pub node_rpc: String,
+
+    /// Path to Scruple node `.cookie` file (or raw 64-hex cookie token)
+    #[arg(long, env = "SCRUPLE_POOL_RPC_COOKIE")]
+    pub rpc_cookie: Option<PathBuf>,
+
+    /// Human-readable pool name advertised in `Welcome` and `/api/v1/stats`
+    #[arg(long, env = "SCRUPLE_POOL_NAME", default_value = "Scruple Pool")]
+    pub pool_name: String,
+
+    /// Pool fee in basis points (`100` = 1.00%, max `5000` = 50%)
+    #[arg(long, env = "SCRUPLE_POOL_FEE_BPS", default_value_t = 0)]
+    pub fee_bps: u16,
+
+    /// Optional payout address receiving `--fee-bps` when blocks mature
+    #[arg(long, env = "SCRUPLE_POOL_FEE_ADDRESS")]
+    pub fee_address: Option<String>,
+
+    /// Optional file containing a payout address for `--fee-bps` (checked dynamically before each block settles)
+    #[arg(long, env = "SCRUPLE_POOL_FEE_ADDRESS_FILE")]
+    pub fee_address_file: Option<PathBuf>,
+
+    /// Minimum pending balance in grains before batch payout (`10_000_000` = 0.10 XSL)
+    #[arg(
+        long,
+        env = "SCRUPLE_POOL_MIN_PAYOUT_GRAINS",
+        default_value_t = 10_000_000
+    )]
+    pub min_payout_grains: u64,
+
+    /// PPLNS lookback factor relative to recent share window (number of shares in round window)
+    #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 2_000)]
+    pub pplns_shares: usize,
+
+    /// Starting share difficulty assigned to newly connected workers
+    #[arg(long, env = "SCRUPLE_POOL_INITIAL_SHARE_DIFF", default_value_t = 16)]
+    pub initial_share_diff: u64,
+
+    /// Minimum allowed VarDiff share difficulty
+    #[arg(long, env = "SCRUPLE_POOL_MIN_SHARE_DIFF", default_value_t = 4)]
+    pub min_share_diff: u64,
+
+    /// Target interval between shares per worker for VarDiff retargeting (seconds)
+    #[arg(long, env = "SCRUPLE_POOL_TARGET_SHARE_SECS", default_value_t = 20)]
+    pub target_share_secs: u64,
+
+    /// Maximum concurrent WebSocket connections allowed from a single source IP
+    #[arg(long, env = "SCRUPLE_POOL_MAX_CONNS_PER_IP", default_value_t = 32)]
+    pub max_conns_per_ip: usize,
+
+    /// Template polling interval in milliseconds
+    #[arg(long, env = "SCRUPLE_POOL_TEMPLATE_POLL_MS", default_value_t = 1500)]
+    pub template_poll_ms: u64,
+
+    /// Payout & maturity check interval in seconds
+    #[arg(long, env = "SCRUPLE_POOL_PAYOUT_INTERVAL_SECS", default_value_t = 15)]
+    pub payout_interval_secs: u64,
+
+    /// Wallet passphrase for `<data-dir>/pool-wallet.json` (prefer env `SCRUPLE_POOL_WALLET_PASSPHRASE` or unencrypted 0600 key inside private volume)
+    #[arg(long, env = "SCRUPLE_POOL_WALLET_PASSPHRASE")]
+    pub wallet_passphrase: Option<String>,
+}
+
+impl PoolConfig {
+    pub fn template_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.template_poll_ms.clamp(200, 10_000))
+    }
+
+    pub fn payout_interval(&self) -> Duration {
+        Duration::from_secs(self.payout_interval_secs.clamp(1, 300))
+    }
+}

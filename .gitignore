@@ -1,0 +1,9 @@
+target/
+*data*/
+*.json
+!**/fixtures/*.json
+*.mnemonic
+*.redb
+*.lock
+*.cookie
+.env
