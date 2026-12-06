@@ -235,7 +235,7 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                         match cmsg {
                             PoolClientMsg::Hello { .. } => {}
                             PoolClientMsg::Ping { ts, reported_hps } => {
-                                coord.update_worker_hps(&worker_id, reported_hps);
+                                let adjusted_diff = coord.update_worker_hps(&worker_id, reported_hps);
                                 let stats = coord.stats_snapshot();
                                 let acct = coord.ledger.get_miner(&addr_trimmed).ok().flatten().unwrap_or_default();
                                 let pong = PoolServerMsg::Pong {
@@ -246,6 +246,15 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                                 };
                                 if !send_json(&mut ws, &pong).await {
                                     break;
+                                }
+                                if let Some(new_diff) = adjusted_diff {
+                                    if let (Some(job), Some(cur_w)) = (coord.current_job(), coord.worker_state(&worker_id)) {
+                                        let (ns, ne) = cur_w.nonce_range();
+                                        let jmsg = job_to_server_msg(&job, new_diff, ns, ne, false);
+                                        if !send_json(&mut ws, &jmsg).await {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             PoolClientMsg::Submit { req_id, job_id, nonce, hash_hex: _, reported_hps } => {

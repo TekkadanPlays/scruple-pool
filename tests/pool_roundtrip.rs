@@ -79,7 +79,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         fee_address_file: None,
         min_payout_grains: 500_000,
         pplns_shares: 100,
-        initial_share_diff: 2,
+        initial_share_diff: 8,
         min_share_diff: 1,
         target_share_secs: 5,
         max_conns_per_ip: 16,
@@ -138,6 +138,12 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
     stop.store(true, Ordering::SeqCst);
     let mine_stats = miner_thread.join().unwrap().unwrap();
     assert!(mine_stats.accepted_shares >= 3);
+    let miner_acct = coord.ledger.get_miner(&miner_addr).unwrap().unwrap();
+    assert!(
+        miner_acct.rejected_shares <= 2,
+        "unexpected startup rejections: {}",
+        miner_acct.rejected_shares
+    );
 
     // Run settlement cycle -> should mature at least block #1 (`height >= 1 + 2`) and broadcast payout!
     run_settlement_cycle(&coord).await.unwrap();

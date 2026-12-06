@@ -31,6 +31,7 @@ pub struct BlockTemplateJob {
     pub block: Block,
     pub seen_nonces: HashSet<u64>,
     pub created_at: Instant,
+    pub superseded_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,8 @@ pub struct ConnectedWorker {
     pub agent: String,
     pub reported_hps: u64,
     pub share_difficulty: u64,
+    pub prev_share_difficulty: u64,
+    pub diff_changed_at: Instant,
     pub round_best_diff: u64,
     pub connected_at: Instant,
     pub last_share_at: Instant,
@@ -383,11 +386,18 @@ impl PoolCoordinator {
         let mut rnd = [0u8; 4];
         OsRng.fill_bytes(&mut rnd);
         let worker_id = format!("w-{}-{}", slot, hex::encode(rnd));
-        let start_diff = self
+        let base_diff = self
             .config
             .initial_share_diff
             .max(self.config.min_share_diff)
             .max(1);
+        let start_diff = if reported_hps > 0 {
+            reported_hps
+                .saturating_mul(self.config.target_share_secs.max(5))
+                .max(self.config.min_share_diff.max(1))
+        } else {
+            base_diff
+        };
         let now = Instant::now();
         let w = ConnectedWorker {
             worker_id: worker_id.clone(),
@@ -397,6 +407,8 @@ impl PoolCoordinator {
             agent,
             reported_hps,
             share_difficulty: start_diff,
+            prev_share_difficulty: start_diff,
+            diff_changed_at: now,
             round_best_diff: 0,
             connected_at: now,
             last_share_at: now,
@@ -415,10 +427,25 @@ impl PoolCoordinator {
         self.inner.lock().unwrap().workers.remove(worker_id);
     }
 
-    pub fn update_worker_hps(&self, worker_id: &str, reported_hps: u64) {
+    pub fn update_worker_hps(&self, worker_id: &str, reported_hps: u64) -> Option<u64> {
+        let target_secs = self.config.target_share_secs.max(5);
+        let min_d = self.config.min_share_diff.max(1);
         if let Some(w) = self.inner.lock().unwrap().workers.get_mut(worker_id) {
             w.reported_hps = reported_hps;
+            if reported_hps > 0 && w.round_best_diff == 0 && w.window_shares == 0 {
+                let ideal = reported_hps.saturating_mul(target_secs).max(min_d);
+                if ideal.saturating_mul(2) < w.share_difficulty
+                    || ideal > w.share_difficulty.saturating_mul(2)
+                {
+                    w.prev_share_difficulty = w.share_difficulty;
+                    w.share_difficulty = ideal;
+                    w.diff_changed_at = Instant::now();
+                    w.window_started = Instant::now();
+                    return Some(ideal);
+                }
+            }
         }
+        None
     }
 
     pub fn current_job(&self) -> Option<BlockTemplateJob> {
@@ -486,6 +513,7 @@ impl PoolCoordinator {
             block,
             seen_nonces: HashSet::new(),
             created_at: Instant::now(),
+            superseded_at: None,
         };
 
         let mut clean_jobs = force;
@@ -495,16 +523,25 @@ impl PoolCoordinator {
                 .current_job
                 .as_ref()
                 .is_none_or(|prev| prev.prev_hash != new_job.prev_hash);
+            let now_inst = Instant::now();
             if tip_changed {
                 clean_jobs = true;
                 guard.round_shares = 0;
-                guard.recent_jobs.clear();
+                for j in &mut guard.recent_jobs {
+                    if j.superseded_at.is_none() {
+                        j.superseded_at = Some(now_inst);
+                    }
+                }
             }
+            guard.recent_jobs.retain(|j| {
+                j.superseded_at
+                    .is_none_or(|t| t.elapsed() <= Duration::from_secs(2))
+            });
             guard.chain_height = height.saturating_sub(1);
             guard.chain_target_bits = target_bits;
             guard.current_job = Some(new_job.clone());
             guard.recent_jobs.push_back(new_job);
-            while guard.recent_jobs.len() > 6 {
+            while guard.recent_jobs.len() > 16 {
                 guard.recent_jobs.pop_front();
             }
         }
@@ -523,7 +560,7 @@ impl PoolCoordinator {
         let now_secs = now_unix_secs();
 
         // 1. Validate worker, nonce slice, and duplicate nonce against matching job.
-        let (worker, header, seed, block_snapshot) = {
+        let (worker, header, seed, block_snapshot, is_superseded) = {
             let mut guard = self.inner.lock().unwrap();
             let Some(w) = guard.workers.get_mut(worker_id) else {
                 return ShareSubmitOutcome {
@@ -554,7 +591,11 @@ impl PoolCoordinator {
                 };
             }
 
-            let Some(job) = guard.recent_jobs.iter_mut().find(|j| j.job_id == job_id) else {
+            let Some(job) = guard.recent_jobs.iter_mut().find(|j| {
+                j.job_id == job_id
+                    && j.superseded_at
+                        .is_none_or(|t| t.elapsed() <= Duration::from_secs(2))
+            }) else {
                 let addr = worker_snap.address.clone();
                 drop(guard);
                 let acct = self
@@ -569,6 +610,8 @@ impl PoolCoordinator {
                     reason: Some("stale or unknown job_id".into()),
                 };
             };
+
+            let is_superseded = job.superseded_at.is_some();
 
             if !job.seen_nonces.insert(nonce) {
                 let addr = worker_snap.address.clone();
@@ -588,7 +631,7 @@ impl PoolCoordinator {
 
             let mut hdr = job.block.header.clone();
             hdr.nonce = nonce;
-            (worker_snap, hdr, job.seed, job.block.clone())
+            (worker_snap, hdr, job.seed, job.block.clone(), is_superseded)
         };
 
         // 2. Verify RandomX PoW hash in Light mode behind bounded semaphore.
@@ -632,8 +675,7 @@ impl PoolCoordinator {
             }
         };
 
-        let share_target = match effective_share_target(worker.share_difficulty, header.target_bits)
-        {
+        let cur_target = match effective_share_target(worker.share_difficulty, header.target_bits) {
             Ok(t) => t,
             Err(e) => {
                 let acct = self
@@ -650,7 +692,29 @@ impl PoolCoordinator {
             }
         };
 
-        if U256::from_be_bytes(&hash) > share_target {
+        let hash_val = U256::from_be_bytes(&hash);
+        let credited_diff = if hash_val <= cur_target {
+            worker.share_difficulty
+        } else if worker.diff_changed_at.elapsed() <= Duration::from_secs(10)
+            && worker.prev_share_difficulty < worker.share_difficulty
+        {
+            match effective_share_target(worker.prev_share_difficulty, header.target_bits) {
+                Ok(grace_target) if hash_val <= grace_target => worker.prev_share_difficulty,
+                _ => {
+                    let acct = self
+                        .ledger
+                        .record_rejected_share(&worker.address, now_secs)
+                        .unwrap_or_default();
+                    return ShareSubmitOutcome {
+                        accepted: false,
+                        block_found: false,
+                        share_difficulty: worker.share_difficulty,
+                        account: acct,
+                        reason: Some("low difficulty share (above target)".into()),
+                    };
+                }
+            }
+        } else {
             let acct = self
                 .ledger
                 .record_rejected_share(&worker.address, now_secs)
@@ -662,7 +726,7 @@ impl PoolCoordinator {
                 account: acct,
                 reason: Some("low difficulty share (above target)".into()),
             };
-        }
+        };
 
         let roll_diff = hash_difficulty_approx(&hash);
         let block_height = block_snapshot
@@ -677,7 +741,7 @@ impl PoolCoordinator {
             .record_accepted_share(
                 &worker.address,
                 &worker.worker_name,
-                worker.share_difficulty,
+                credited_diff,
                 roll_diff,
                 block_height,
                 now_secs,
@@ -688,9 +752,7 @@ impl PoolCoordinator {
         let next_diff = {
             let mut guard = self.inner.lock().unwrap();
             guard.round_shares = guard.round_shares.saturating_add(1);
-            guard
-                .recent_shares
-                .push_back((now_secs, worker.share_difficulty));
+            guard.recent_shares.push_back((now_secs, credited_diff));
             let cutoff = now_secs.saturating_sub(600);
             while guard
                 .recent_shares
@@ -707,11 +769,21 @@ impl PoolCoordinator {
                 w.round_best_diff = w.round_best_diff.max(roll_diff);
                 w.window_shares += 1;
                 let elapsed = w.window_started.elapsed().as_secs_f64();
-                if w.window_shares >= 6 && elapsed >= 15.0 {
-                    let avg_secs = elapsed / (w.window_shares as f64);
-                    let ratio = (target_secs / avg_secs.max(0.25)).clamp(0.5, 2.0);
+                let avg_secs = elapsed / (w.window_shares as f64);
+                let fast_flood =
+                    w.window_shares >= 4 && elapsed >= 2.0 && avg_secs < target_secs * 0.35;
+                let normal_retarget = (w.window_shares >= 4 && elapsed >= 12.0)
+                    || (w.window_shares >= 1 && elapsed >= target_secs * 2.0);
+                if fast_flood || normal_retarget {
+                    let max_step = if fast_flood { 8.0 } else { 2.0 };
+                    let ratio = (target_secs / avg_secs.max(0.05)).clamp(0.5, max_step);
                     let updated = ((w.share_difficulty as f64) * ratio).round() as u64;
-                    w.share_difficulty = updated.max(min_d);
+                    let new_diff = updated.max(min_d);
+                    if new_diff != w.share_difficulty {
+                        w.prev_share_difficulty = w.share_difficulty;
+                        w.share_difficulty = new_diff;
+                        w.diff_changed_at = Instant::now();
+                    }
                     w.window_shares = 0;
                     w.window_started = Instant::now();
                 }
@@ -723,7 +795,7 @@ impl PoolCoordinator {
 
         // 4. Did this share ALSO beat the full network block target? Submit immediately!
         let mut block_found = false;
-        if hash_meets_target(&hash, header.target_bits).unwrap_or(false) {
+        if !is_superseded && hash_meets_target(&hash, header.target_bits).unwrap_or(false) {
             let mut full_block = block_snapshot;
             full_block.header.nonce = nonce;
             let raw_hex = hex::encode(full_block.to_bytes());
@@ -840,7 +912,16 @@ impl PoolCoordinator {
                 .sum();
             let workers_list: Vec<ConnectedWorker> = guard.workers.values().cloned().collect();
             let reported_sum: u64 = workers_list.iter().map(|w| w.reported_hps).sum();
-            let share_hps = sum_diff / 600;
+            let window_secs = guard
+                .recent_shares
+                .front()
+                .map(|(first_ts, _)| now_secs.saturating_sub(*first_ts).clamp(20, 600))
+                .unwrap_or(600);
+            let share_hps = if guard.recent_shares.len() >= 2 {
+                sum_diff / window_secs
+            } else {
+                0
+            };
             let hps = if share_hps > 0 {
                 share_hps
             } else {

@@ -59,8 +59,8 @@ pub struct PoolConfig {
     #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 2_000)]
     pub pplns_shares: usize,
 
-    /// Starting share difficulty assigned to newly connected workers
-    #[arg(long, env = "SCRUPLE_POOL_INITIAL_SHARE_DIFF", default_value_t = 16)]
+    /// Starting share difficulty assigned to newly connected workers (also seeded from reported_hps when higher)
+    #[arg(long, env = "SCRUPLE_POOL_INITIAL_SHARE_DIFF", default_value_t = 8_192)]
     pub initial_share_diff: u64,
 
     /// Minimum allowed VarDiff share difficulty
