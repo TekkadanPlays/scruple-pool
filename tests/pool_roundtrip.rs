@@ -78,7 +78,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         fee_bps: 100, // 1% -> fountain_addr
         fee_address: Some(fountain_addr.clone()),
         fee_address_file: None,
-        min_payout_grains: 500_000,
+        min_payout_grains: 10_000_000,
         pplns_shares: 100,
         initial_share_diff: 8,
         min_share_diff: 1,

@@ -70,21 +70,34 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
         }
     }
 
-    // 2. Collect miners eligible for batch payout.
+    // 2. Collect miners eligible for batch payout, piggybacking accumulated pool fees
+    //    (e.g. Grain Fountain 1% share) when a payout batch is already broadcasting.
     let min_payout = coord.config.min_payout_grains.max(DUST_FLOOR);
-    let mut eligible = coord
-        .ledger
-        .list_miners()
-        .map_err(|e| e.to_string())?
-        .into_iter()
+    let all_miners = coord.ledger.list_miners().map_err(|e| e.to_string())?;
+    let mut eligible = all_miners
+        .iter()
         .filter(|m| m.pending_grains >= min_payout)
+        .cloned()
         .collect::<Vec<_>>();
 
     if eligible.is_empty() {
         return Ok(());
     }
     eligible.sort_by_key(|b| std::cmp::Reverse(b.pending_grains));
-    eligible.truncate(MAX_RECIPIENTS_PER_TX);
+    let fee_piggyback = fee_addr.as_deref().and_then(|fa| {
+        if eligible.iter().any(|m| m.address == fa) {
+            return None;
+        }
+        all_miners
+            .into_iter()
+            .find(|m| m.address == fa && m.pending_grains >= DUST_FLOOR.saturating_add(2_000))
+    });
+    if let Some(fee_acct) = fee_piggyback {
+        eligible.truncate(MAX_RECIPIENTS_PER_TX.saturating_sub(1));
+        eligible.push(fee_acct);
+    } else {
+        eligible.truncate(MAX_RECIPIENTS_PER_TX);
+    }
 
     // 3. Query node for pool wallet UTXOs + mempool state (for pruning confirmed in-flight tracking).
     let (addr_hashes_hex, mempool_txids): (Vec<String>, HashSet<String>) = {
