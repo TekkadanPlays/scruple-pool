@@ -71,7 +71,7 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
     }
 
     // 2. Collect miners eligible for batch payout, piggybacking accumulated pool fees
-    //    (e.g. Grain Fountain 1% share) when a payout batch is already broadcasting.
+    //    (e.g. a 1% community grain faucet or operator fee address) when a payout batch is already broadcasting.
     let min_payout = coord.config.min_payout_grains.max(DUST_FLOOR);
     let all_miners = coord.ledger.list_miners().map_err(|e| e.to_string())?;
     let mut eligible = all_miners

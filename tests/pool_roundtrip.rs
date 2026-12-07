@@ -64,9 +64,9 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
     let miner_h = miner_wallet.keys[0].addr_hash().unwrap();
     let miner_addr = format_address_bech32m(Network::Devnet, 1, &miner_h);
 
-    let (fountain_wallet, _) = Wallet::create_new();
-    let fountain_h = fountain_wallet.keys[0].addr_hash().unwrap();
-    let fountain_addr = format_address_bech32m(Network::Devnet, 1, &fountain_h);
+    let (faucet_wallet, _) = Wallet::create_new();
+    let faucet_h = faucet_wallet.keys[0].addr_hash().unwrap();
+    let faucet_addr = format_address_bech32m(Network::Devnet, 1, &faucet_h);
 
     let cfg = PoolConfig {
         network: Network::Devnet,
@@ -75,8 +75,8 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         node_rpc: rpc_addr.clone(),
         rpc_cookie: Some(cookie_path),
         pool_name: "Test Devnet Pool".into(),
-        fee_bps: 100, // 1% -> fountain_addr
-        fee_address: Some(fountain_addr.clone()),
+        fee_bps: 100, // 1% -> faucet_addr
+        fee_address: Some(faucet_addr.clone()),
         fee_address_file: None,
         min_payout_grains: 10_000_000,
         pplns_shares: 100,
@@ -169,10 +169,10 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         Some(&cookie),
     )
     .unwrap();
-    let fountain_utxos = call_rpc(
+    let faucet_utxos = call_rpc(
         &rpc_addr,
         "utxos",
-        serde_json::json!({ "addr_hashes": [hex::encode(fountain_h)] }),
+        serde_json::json!({ "addr_hashes": [hex::encode(faucet_h)] }),
         Some(&cookie),
     )
     .unwrap();
@@ -183,7 +183,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         .iter()
         .map(|u| u["utxo"]["output"]["amount"].as_u64().unwrap_or(0))
         .sum();
-    let fountain_sum: u64 = fountain_utxos
+    let faucet_sum: u64 = faucet_utxos
         .as_array()
         .unwrap()
         .iter()
@@ -195,8 +195,8 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         "miner expected ~99% of block reward, got {miner_sum}"
     );
     assert!(
-        (990_000..=1_000_000).contains(&fountain_sum),
-        "fee address expected ~1% (1,000,000 gr minus tiny proportional fee), got {fountain_sum}"
+        (990_000..=1_000_000).contains(&faucet_sum),
+        "fee address expected ~1% (1,000,000 gr minus tiny proportional fee), got {faucet_sum}"
     );
 
     poll_task.abort();
