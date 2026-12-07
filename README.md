@@ -9,9 +9,11 @@ Any Scruple operator can run this standalone service alongside a local `scruple 
 - **Zero duplicate work:** Every connected worker receives a disjoint 40-bit nonce slice (`slot << 40`) on each `get_block_template` job.
 - **Light-mode RandomX verification (~256 MB RAM):** Shares are verified out-of-band before credit, and full-target solutions immediately call `submit_block` on your node.
 - **PPLNS & automatic batch payouts:** Once a block hits coinbase maturity (`24` blocks on Mainnet), rewards distribute pro-rata across recent shares minus optional `--fee-bps` (e.g. for an operator or community Grain Faucet), paying out automatically in multi-output SQIsign transactions.
-- **Public REST API + Stratum-lite WebSocket (`ws://` / `wss://`):**
+- **Private-by-default public REST endpoints + Stratum-lite WebSocket (`ws://` / `wss://`):**
   - `GET /ws` and `GET /ws/pool` — `scruple-pool-v1` WebSocket endpoint
-  - `GET /api/v1/stats`, `/api/v1/blocks`, `/api/v1/payouts`, `/api/v1/miner/<address>`
+  - `GET /api/v1/stats` — pool + network telemetry, `client_agents` breakdown, anonymous `high_scores`, and 24h `hashrate_history` (miner addresses, worker names, and pending balances are omitted unless opted in with `--expose-public-miners`)
+  - `GET /api/v1/blocks`, `/api/v1/payouts` — block maturity/effort and payout batch summaries (`finder_address` and `recipients` redacted by default)
+  - `GET /api/v1/miner/<address>` — full-address capability lookup returning that miner's own active workers, share stats, pending/paid balance, and estimated next-block PPLNS share
   - `GET /healthz`
 
 ## Building

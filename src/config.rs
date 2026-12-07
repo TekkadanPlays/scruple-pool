@@ -86,6 +86,14 @@ pub struct PoolConfig {
     /// Wallet passphrase for `<data-dir>/pool-wallet.json` (prefer env `SCRUPLE_POOL_WALLET_PASSPHRASE` or unencrypted 0600 key inside private volume)
     #[arg(long, env = "SCRUPLE_POOL_WALLET_PASSPHRASE")]
     pub wallet_passphrase: Option<String>,
+
+    /// Expose truncated miner addresses, worker names, and public address leaderboards on unauthenticated `/api/v1/*` endpoints (disabled by default for miner privacy)
+    #[arg(
+        long,
+        env = "SCRUPLE_POOL_EXPOSE_PUBLIC_MINERS",
+        default_value_t = false
+    )]
+    pub expose_public_miners: bool,
 }
 
 impl PoolConfig {

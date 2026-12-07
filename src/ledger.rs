@@ -84,6 +84,12 @@ pub struct PoolBlockRecord {
     pub status: BlockStatus,
     pub settled: bool,
     pub pplns_weights: BTreeMap<String, u128>,
+    #[serde(default)]
+    pub round_work: u64,
+    #[serde(default)]
+    pub expected_work: u64,
+    #[serde(default)]
+    pub effort_pct: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -94,6 +100,10 @@ pub struct MinerAccount {
     pub accepted_shares: u64,
     pub rejected_shares: u64,
     pub best_difficulty: u64,
+    #[serde(default)]
+    pub best_difficulty_agent: String,
+    #[serde(default)]
+    pub best_difficulty_at: u64,
     pub blocks_found: u64,
     pub last_seen: u64,
 }
@@ -105,6 +115,8 @@ pub struct PayoutRecord {
     pub total_grains: u64,
     pub fee_paid_grains: u64,
     pub recipients: Vec<(String, u64)>,
+    #[serde(default)]
+    pub recipient_count: usize,
     pub timestamp: u64,
 }
 
@@ -142,12 +154,21 @@ impl PoolLedger {
         &self,
         address: &str,
         worker: &str,
+        agent: &str,
         difficulty: u64,
         roll_diff: u64,
         height: u64,
         timestamp: u64,
         keep_max_shares: usize,
     ) -> Result<MinerAccount, LedgerError> {
+        let clean_agent: String = {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                "scruple".to_owned()
+            } else {
+                trimmed.chars().take(48).collect()
+            }
+        };
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
         let mut miner;
@@ -192,7 +213,16 @@ impl PoolLedger {
                 },
             };
             miner.accepted_shares = miner.accepted_shares.saturating_add(1);
-            miner.best_difficulty = miner.best_difficulty.max(roll_diff);
+            if roll_diff > miner.best_difficulty || (miner.best_difficulty == 0 && roll_diff > 0) {
+                miner.best_difficulty = roll_diff;
+                miner.best_difficulty_agent = clean_agent;
+                miner.best_difficulty_at = timestamp;
+            } else if miner.best_difficulty_agent.is_empty() {
+                miner.best_difficulty_agent = clean_agent;
+                if miner.best_difficulty_at == 0 {
+                    miner.best_difficulty_at = timestamp;
+                }
+            }
             miner.last_seen = timestamp;
             let mbytes = serde_json::to_vec(&miner)?;
             miners.insert(address, mbytes.as_slice())?;
@@ -238,6 +268,8 @@ impl PoolLedger {
         finder_worker: &str,
         timestamp: u64,
         pplns_window: usize,
+        round_work: u64,
+        expected_work: u64,
     ) -> Result<PoolBlockRecord, LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
@@ -257,6 +289,12 @@ impl PoolLedger {
                 weights.insert(finder_address.to_owned(), 1);
             }
 
+            let effort_pct = if expected_work > 0 {
+                (round_work as f64 / expected_work as f64) * 100.0
+            } else {
+                0.0
+            };
+
             let mut blocks = tx.open_table(BLOCKS_TABLE)?;
             rec = PoolBlockRecord {
                 height,
@@ -269,6 +307,9 @@ impl PoolLedger {
                 status: BlockStatus::Immature,
                 settled: false,
                 pplns_weights: weights,
+                round_work,
+                expected_work,
+                effort_pct,
             };
             let bbytes = serde_json::to_vec(&rec)?;
             blocks.insert(height, bbytes.as_slice())?;
@@ -330,6 +371,44 @@ impl PoolLedger {
             out.push(serde_json::from_slice(val.value())?);
         }
         Ok(out)
+    }
+
+    pub fn current_pplns_share_for_address(
+        &self,
+        address: &str,
+        pplns_window: usize,
+    ) -> Result<(u128, u128), LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(SHARES_TABLE)?;
+        let mut miner_weight: u128 = 0;
+        let mut total_weight: u128 = 0;
+        for item in table.iter()?.rev().take(pplns_window.max(1)) {
+            let (_, val) = item?;
+            let rec: ShareRecord = serde_json::from_slice(val.value())?;
+            let w = u128::from(rec.difficulty.max(1));
+            total_weight = total_weight.saturating_add(w);
+            if rec.address == address {
+                miner_weight = miner_weight.saturating_add(w);
+            }
+        }
+        Ok((miner_weight, total_weight))
+    }
+
+    pub fn work_since_timestamp(&self, since_ts: u64) -> Result<(u64, u64), LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(SHARES_TABLE)?;
+        let mut count: u64 = 0;
+        let mut sum_work: u64 = 0;
+        for item in table.iter()?.rev() {
+            let (_, val) = item?;
+            let rec: ShareRecord = serde_json::from_slice(val.value())?;
+            if rec.timestamp <= since_ts {
+                break;
+            }
+            count = count.saturating_add(1);
+            sum_work = sum_work.saturating_add(rec.difficulty.max(1));
+        }
+        Ok((count, sum_work))
     }
 
     pub fn mark_block_orphaned(&self, height: u64) -> Result<(), LedgerError> {
@@ -478,6 +557,7 @@ impl PoolLedger {
                 txid_hex: txid_hex.to_owned(),
                 total_grains: total_sent,
                 fee_paid_grains: tx_fee_grains,
+                recipient_count: recipients.len(),
                 recipients,
                 timestamp,
             };

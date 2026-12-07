@@ -8,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use scruple::crypto::{format_address_bech32m, parse_address_for_network, Hash32};
-use scruple::params::{Network, NetworkParams, BLOCK_REWARD};
+use scruple::params::{Network, NetworkParams, BLOCK_REWARD, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH};
 use scruple::pool::PROTOCOL_VERSION;
 use scruple::pow::{
-    effective_share_target, hash_difficulty_approx, hash_meets_target, RandomXEngine, U256,
+    effective_share_target, hash_difficulty_approx, hash_meets_target, work_from_bits,
+    RandomXEngine, U256,
 };
 use scruple::rpc::{call_rpc, read_rpc_cookie, ChainInfo, MAX_ADDR_HASH_FILTER};
 use scruple::types::{Block, OutPoint};
@@ -70,9 +71,36 @@ pub struct WorkerSummaryDto {
     pub worker_id: String,
     pub address_short: String,
     pub worker_name: String,
+    #[serde(default)]
+    pub agent: String,
     pub reported_hps: u64,
     pub share_difficulty: u64,
     pub best_difficulty: u64,
+    #[serde(default)]
+    pub connected_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientAgentSummaryDto {
+    pub agent: String,
+    pub workers: usize,
+    pub hashrate_hps: u64,
+    pub best_difficulty: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HighScoreDto {
+    pub rank: usize,
+    pub best_difficulty: u64,
+    pub agent: String,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HashratePointDto {
+    pub timestamp: u64,
+    pub hashrate_hps: u64,
+    pub active_workers: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,12 +117,60 @@ pub struct PoolStatsResponse {
     pub active_workers: usize,
     pub unique_miners_connected: usize,
     pub pool_hashrate_hps: u64,
+    #[serde(default)]
+    pub pool_hashrate_1h_hps: u64,
+    #[serde(default)]
+    pub uptime_secs: u64,
     pub round_shares: u64,
+    #[serde(default)]
+    pub pool_round_shares: u64,
+    #[serde(default)]
+    pub pool_round_work: u64,
+    #[serde(default)]
+    pub current_effort_pct: f64,
+    #[serde(default)]
+    pub network_difficulty_hashes: f64,
+    #[serde(default)]
+    pub network_hashrate_hps: u64,
+    #[serde(default)]
+    pub pool_network_share_pct: f64,
+    #[serde(default)]
+    pub expected_block_eta_secs: u64,
+    #[serde(default)]
+    pub avg_block_time_secs: f64,
+    #[serde(default)]
+    pub target_block_time_secs: u64,
+    #[serde(default)]
+    pub last_block_timestamp: u64,
+    #[serde(default)]
+    pub block_reward_grains: u64,
+    #[serde(default)]
+    pub circulating_supply_grains: u64,
+    #[serde(default)]
+    pub connected_peers: usize,
+    #[serde(default)]
+    pub mempool_txs: usize,
+    #[serde(default)]
+    pub mempool_bytes: usize,
+    #[serde(default)]
+    pub mempool_median_fee_per_byte: f64,
+    #[serde(default)]
+    pub randomx_epoch: u64,
+    #[serde(default)]
+    pub randomx_blocks_until_rotation: u64,
+    #[serde(default)]
+    pub randomx_epoch_progress_pct: f64,
     pub blocks_found: usize,
     pub blocks_confirmed: usize,
     pub total_paid_grains: u64,
     pub top_miners: Vec<MinerAccount>,
     pub active_worker_list: Vec<WorkerSummaryDto>,
+    #[serde(default)]
+    pub client_agents: Vec<ClientAgentSummaryDto>,
+    #[serde(default)]
+    pub high_scores: Vec<HighScoreDto>,
+    #[serde(default)]
+    pub hashrate_history: Vec<HashratePointDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +178,10 @@ pub struct MinerLookupResponse {
     pub found: bool,
     pub account: MinerAccount,
     pub active_workers: Vec<WorkerSummaryDto>,
+    #[serde(default)]
+    pub estimated_pplns_share_pct: f64,
+    #[serde(default)]
+    pub estimated_next_block_grains: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +200,7 @@ pub struct PoolCoordinator {
     pub pool_wallet: Arc<Mutex<PoolWalletState>>,
     pub in_flight_outpoints: Arc<Mutex<HashSet<OutPoint>>>,
     pub job_tx: broadcast::Sender<BroadcastWork>,
+    pub started_at_unix: u64,
     rpc_cookie_cache: Mutex<Option<String>>,
     inner: Mutex<CoordinatorInner>,
     verify_sem: Arc<Semaphore>,
@@ -135,15 +216,154 @@ pub struct PoolWalletState {
     pub current_mining_address: String,
 }
 
+struct NetworkPulseState {
+    connected_peers: usize,
+    mempool_txs: usize,
+    mempool_bytes: usize,
+    mempool_median_fee_per_byte: f64,
+    last_mempool_poll: Option<Instant>,
+    block_reward_grains: u64,
+    circulating_supply_grains: u64,
+    avg_block_time_secs: f64,
+    network_hashrate_hps: u64,
+    last_block_timestamp: u64,
+}
+
+impl Default for NetworkPulseState {
+    fn default() -> Self {
+        Self {
+            connected_peers: 0,
+            mempool_txs: 0,
+            mempool_bytes: 0,
+            mempool_median_fee_per_byte: 0.0,
+            last_mempool_poll: None,
+            block_reward_grains: BLOCK_REWARD,
+            circulating_supply_grains: 0,
+            avg_block_time_secs: 0.0,
+            network_hashrate_hps: 0,
+            last_block_timestamp: 0,
+        }
+    }
+}
+
 struct CoordinatorInner {
     current_job: Option<BlockTemplateJob>,
     recent_jobs: VecDeque<BlockTemplateJob>,
     chain_height: u64,
     chain_target_bits: u32,
     round_shares: u64,
+    pool_round_shares: u64,
+    pool_round_work: u64,
     workers: HashMap<String, ConnectedWorker>,
     ip_counts: HashMap<String, usize>,
     recent_shares: VecDeque<(u64, u64)>, // (timestamp_secs, difficulty)
+    hashrate_history: VecDeque<HashratePointDto>,
+    last_history_sample_secs: u64,
+    network: NetworkPulseState,
+}
+
+impl CoordinatorInner {
+    fn compute_hashrates(&self, now_secs: u64) -> (u64, u64) {
+        let cutoff_10m = now_secs.saturating_sub(600);
+        let cutoff_1h = now_secs.saturating_sub(3600);
+
+        let mut sum_10m: u64 = 0;
+        let mut count_10m: usize = 0;
+        let mut first_10m: Option<u64> = None;
+
+        let mut sum_1h: u64 = 0;
+        let mut count_1h: usize = 0;
+        let mut first_1h: Option<u64> = None;
+
+        for &(ts, diff) in &self.recent_shares {
+            if ts >= cutoff_1h {
+                sum_1h = sum_1h.saturating_add(diff);
+                count_1h += 1;
+                if first_1h.is_none() {
+                    first_1h = Some(ts);
+                }
+            }
+            if ts >= cutoff_10m {
+                sum_10m = sum_10m.saturating_add(diff);
+                count_10m += 1;
+                if first_10m.is_none() {
+                    first_10m = Some(ts);
+                }
+            }
+        }
+
+        let reported_sum: u64 = self.workers.values().map(|w| w.reported_hps).sum();
+        let hps_10m = if count_10m >= 2 {
+            let win = first_10m
+                .map(|t| now_secs.saturating_sub(t).clamp(20, 600))
+                .unwrap_or(600);
+            let s = sum_10m / win;
+            if s > 0 { s } else { reported_sum }
+        } else {
+            reported_sum
+        };
+        let hps_1h = if count_1h >= 2 {
+            let win = first_1h
+                .map(|t| now_secs.saturating_sub(t).clamp(20, 3600))
+                .unwrap_or(3600);
+            let s = sum_1h / win;
+            if s > 0 { s } else { hps_10m }
+        } else {
+            hps_10m
+        };
+        (hps_10m, hps_1h)
+    }
+
+    fn record_history_sample_if_due(&mut self, now_secs: u64) {
+        if self.last_history_sample_secs != 0
+            && now_secs < self.last_history_sample_secs.saturating_add(60)
+        {
+            return;
+        }
+        let (hps_10m, _) = self.compute_hashrates(now_secs);
+        self.hashrate_history.push_back(HashratePointDto {
+            timestamp: now_secs,
+            hashrate_hps: hps_10m,
+            active_workers: self.workers.len(),
+        });
+        while self.hashrate_history.len() > 1_440 {
+            self.hashrate_history.pop_front();
+        }
+        self.last_history_sample_secs = now_secs;
+    }
+}
+
+fn u256_to_f64(v: &U256) -> f64 {
+    let mut acc = 0.0f64;
+    for &b in &v.to_be_bytes() {
+        acc = acc * 256.0 + (b as f64);
+    }
+    acc
+}
+
+fn sanitize_agent(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "scruple".to_owned();
+    }
+    trimmed.chars().take(48).collect()
+}
+
+fn compute_randomx_epoch(height: u64) -> (u64, u64, f64) {
+    let first_rot = RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+    if height < first_rot {
+        let until = first_rot.saturating_sub(height);
+        let pct = ((height as f64 / first_rot.max(1) as f64) * 100.0).clamp(0.0, 100.0);
+        (0, until, pct)
+    } else {
+        let epoch = (height - RANDOMX_EPOCH_LAG) / RANDOMX_EPOCH_LENGTH;
+        let start = epoch * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let next_rot = (epoch + 1) * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let into = height.saturating_sub(start);
+        let until = next_rot.saturating_sub(height);
+        let pct = ((into as f64 / RANDOMX_EPOCH_LENGTH.max(1) as f64) * 100.0).clamp(0.0, 100.0);
+        (epoch, until, pct)
+    }
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -256,6 +476,14 @@ impl PoolCoordinator {
                 .map_err(|e| format!("invalid --fee-address {faddr:?}: {e}"))?;
         }
 
+        let last_block_ts = ledger
+            .list_blocks()
+            .ok()
+            .and_then(|bs| bs.first().map(|b| b.timestamp))
+            .unwrap_or(0);
+        let (pool_round_shares, pool_round_work) =
+            ledger.work_since_timestamp(last_block_ts).unwrap_or((0, 0));
+
         let (job_tx, _) = broadcast::channel(64);
         Ok(Arc::new(Self {
             config,
@@ -264,6 +492,7 @@ impl PoolCoordinator {
             pool_wallet: Arc::new(Mutex::new(wallet_state)),
             in_flight_outpoints: Arc::new(Mutex::new(HashSet::new())),
             job_tx,
+            started_at_unix: now_unix_secs(),
             rpc_cookie_cache: Mutex::new(None),
             inner: Mutex::new(CoordinatorInner {
                 current_job: None,
@@ -271,9 +500,14 @@ impl PoolCoordinator {
                 chain_height: 0,
                 chain_target_bits: params.initial_target_bits,
                 round_shares: 0,
+                pool_round_shares,
+                pool_round_work,
                 workers: HashMap::new(),
                 ip_counts: HashMap::new(),
                 recent_shares: VecDeque::with_capacity(2048),
+                hashrate_history: VecDeque::with_capacity(256),
+                last_history_sample_secs: 0,
+                network: NetworkPulseState::default(),
             }),
             verify_sem: Arc::new(Semaphore::new(4)),
             rx_engine: Arc::new(Mutex::new(RandomXEngine::new())),
@@ -461,9 +695,24 @@ impl PoolCoordinator {
         let info: ChainInfo =
             serde_json::from_value(info_val).map_err(|e| format!("bad ChainInfo: {e}"))?;
 
-        let (prev_changed, stale_age) = {
-            let guard = self.inner.lock().unwrap();
-            match &guard.current_job {
+        let (prev_changed, stale_age, need_headers, need_mempool) = {
+            let mut guard = self.inner.lock().unwrap();
+            let reward_gr = if info.block_reward > 0 {
+                info.block_reward
+            } else {
+                BLOCK_REWARD
+            };
+            guard.network.connected_peers = info.connected_peers;
+            guard.network.mempool_txs = info.mempool_len;
+            guard.network.mempool_bytes = info.mempool_bytes;
+            guard.network.block_reward_grains = reward_gr;
+            guard.network.circulating_supply_grains = info.height.saturating_mul(reward_gr);
+            if info.mempool_len == 0 {
+                guard.network.mempool_median_fee_per_byte = 0.0;
+            }
+            guard.record_history_sample_if_due(now_unix_secs());
+
+            let (pc, sa) = match &guard.current_job {
                 None => (true, true),
                 Some(j) => {
                     let tip_hex = hex::encode(j.prev_hash);
@@ -472,8 +721,85 @@ impl PoolCoordinator {
                         j.created_at.elapsed() >= Duration::from_secs(30),
                     )
                 }
-            }
+            };
+            let need_hdr = pc || guard.network.last_block_timestamp == 0;
+            let need_mp = info.mempool_len > 0
+                && (pc
+                    || guard
+                        .network
+                        .last_mempool_poll
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
+            (pc, sa, need_hdr, need_mp)
         };
+
+        if need_headers {
+            if let Ok(hdr_val) = self
+                .node_rpc_call("get_headers", serde_json::json!({ "count": 61 }))
+                .await
+            {
+                if let Some(arr) = hdr_val["headers"].as_array() {
+                    let mut parsed: Vec<(u64, u64, f64)> = arr
+                        .iter()
+                        .filter_map(|h| {
+                            let height = h["height"].as_u64()?;
+                            let ts = h["timestamp"].as_u64()?;
+                            let w = h["work"]
+                                .as_str()
+                                .and_then(|s| hex::decode(s).ok())
+                                .and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
+                                .map(|b| u256_to_f64(&U256::from_be_bytes(&b)))
+                                .unwrap_or(0.0);
+                            Some((height, ts, w))
+                        })
+                        .collect();
+                    parsed.sort_by_key(|(h, _, _)| *h);
+                    if let Some((_, last_ts, _)) = parsed.last().copied() {
+                        let mut avg_time = 0.0;
+                        let mut net_hps = 0u64;
+                        if parsed.len() >= 2 {
+                            let first_ts = parsed.first().map(|x| x.1).unwrap_or(last_ts);
+                            let span = last_ts.saturating_sub(first_ts);
+                            if span > 0 {
+                                avg_time = span as f64 / ((parsed.len() - 1) as f64);
+                                let sum_work: f64 = parsed.iter().skip(1).map(|x| x.2).sum();
+                                net_hps = (sum_work / (span as f64)).round().max(0.0) as u64;
+                            }
+                        }
+                        let mut guard = self.inner.lock().unwrap();
+                        guard.network.last_block_timestamp = last_ts;
+                        if avg_time > 0.0 {
+                            guard.network.avg_block_time_secs = avg_time;
+                        }
+                        if net_hps > 0 {
+                            guard.network.network_hashrate_hps = net_hps;
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_mempool {
+            if let Ok(mp_val) = self.node_rpc_call("mempool", serde_json::json!({})).await {
+                let mut rates: Vec<f64> = mp_val["txs"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["fee_per_byte"].as_f64())
+                            .filter(|r| r.is_finite() && *r >= 0.0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                rates.sort_by(|a, b| a.total_cmp(b));
+                let median = if rates.is_empty() {
+                    0.0
+                } else {
+                    rates[rates.len() / 2]
+                };
+                let mut guard = self.inner.lock().unwrap();
+                guard.network.mempool_median_fee_per_byte = median;
+                guard.network.last_mempool_poll = Some(Instant::now());
+            }
+        }
 
         if !force && !prev_changed && !stale_age {
             return Ok(());
@@ -741,6 +1067,7 @@ impl PoolCoordinator {
             .record_accepted_share(
                 &worker.address,
                 &worker.worker_name,
+                &worker.agent,
                 credited_diff,
                 roll_diff,
                 block_height,
@@ -749,22 +1076,25 @@ impl PoolCoordinator {
             )
             .unwrap_or_default();
 
-        let next_diff = {
+        let (next_diff, round_work_snap) = {
             let mut guard = self.inner.lock().unwrap();
             guard.round_shares = guard.round_shares.saturating_add(1);
+            guard.pool_round_shares = guard.pool_round_shares.saturating_add(1);
+            guard.pool_round_work = guard.pool_round_work.saturating_add(credited_diff.max(1));
             guard.recent_shares.push_back((now_secs, credited_diff));
-            let cutoff = now_secs.saturating_sub(600);
-            while guard
-                .recent_shares
-                .front()
-                .is_some_and(|(ts, _)| *ts < cutoff)
+            let cutoff = now_secs.saturating_sub(3_600);
+            while guard.recent_shares.len() > 16_384
+                || guard
+                    .recent_shares
+                    .front()
+                    .is_some_and(|(ts, _)| *ts < cutoff)
             {
                 guard.recent_shares.pop_front();
             }
 
             let target_secs = self.config.target_share_secs.max(5) as f64;
             let min_d = self.config.min_share_diff.max(1);
-            if let Some(w) = guard.workers.get_mut(worker_id) {
+            let nd = if let Some(w) = guard.workers.get_mut(worker_id) {
                 w.last_share_at = Instant::now();
                 w.round_best_diff = w.round_best_diff.max(roll_diff);
                 w.window_shares += 1;
@@ -790,7 +1120,9 @@ impl PoolCoordinator {
                 w.share_difficulty
             } else {
                 worker.share_difficulty
-            }
+            };
+            guard.record_history_sample_if_due(now_secs);
+            (nd, guard.pool_round_work)
         };
 
         // 4. Did this share ALSO beat the full network block target? Submit immediately!
@@ -799,6 +1131,9 @@ impl PoolCoordinator {
             let mut full_block = block_snapshot;
             full_block.header.nonce = nonce;
             let raw_hex = hex::encode(full_block.to_bytes());
+            let expected_work = work_from_bits(header.target_bits)
+                .map(|u| u256_to_f64(&u).round().clamp(1.0, u64::MAX as f64) as u64)
+                .unwrap_or(0);
             match self
                 .node_rpc_call("submit_block", serde_json::json!({ "block_hex": raw_hex }))
                 .await
@@ -824,7 +1159,14 @@ impl PoolCoordinator {
                         &worker.worker_name,
                         now_secs,
                         self.config.pplns_shares,
+                        round_work_snap,
+                        expected_work,
                     );
+                    {
+                        let mut guard = self.inner.lock().unwrap();
+                        guard.pool_round_shares = 0;
+                        guard.pool_round_work = 0;
+                    }
                     block_found = true;
 
                     // Rotate pool wallet receive address after accepted block.
@@ -900,54 +1242,94 @@ impl PoolCoordinator {
 
     pub fn stats_snapshot(&self) -> PoolStatsResponse {
         let now_secs = now_unix_secs();
-        let cutoff = now_secs.saturating_sub(600);
 
-        let (height, bits, round_shares, workers, estimated_hps) = {
+        let (
+            height,
+            bits,
+            round_shares,
+            pool_round_shares,
+            pool_round_work,
+            workers,
+            hps_10m,
+            hps_1h,
+            history,
+            net_peers,
+            net_mempool_txs,
+            net_mempool_bytes,
+            net_mempool_med_fee,
+            net_reward_gr,
+            net_supply_gr,
+            net_avg_blk_time,
+            net_hps,
+            net_last_blk_ts,
+        ) = {
             let guard = self.inner.lock().unwrap();
-            let sum_diff: u64 = guard
-                .recent_shares
-                .iter()
-                .filter(|(ts, _)| *ts >= cutoff)
-                .map(|(_, d)| *d)
-                .sum();
+            let (h10, h1h) = guard.compute_hashrates(now_secs);
             let workers_list: Vec<ConnectedWorker> = guard.workers.values().cloned().collect();
-            let reported_sum: u64 = workers_list.iter().map(|w| w.reported_hps).sum();
-            let window_secs = guard
-                .recent_shares
-                .front()
-                .map(|(first_ts, _)| now_secs.saturating_sub(*first_ts).clamp(20, 600))
-                .unwrap_or(600);
-            let share_hps = if guard.recent_shares.len() >= 2 {
-                sum_diff / window_secs
-            } else {
-                0
-            };
-            let hps = if share_hps > 0 {
-                share_hps
-            } else {
-                reported_sum
-            };
             (
                 guard.chain_height,
                 guard.chain_target_bits,
                 guard.round_shares,
+                guard.pool_round_shares,
+                guard.pool_round_work,
                 workers_list,
-                hps,
+                h10,
+                h1h,
+                guard.hashrate_history.iter().cloned().collect::<Vec<_>>(),
+                guard.network.connected_peers,
+                guard.network.mempool_txs,
+                guard.network.mempool_bytes,
+                guard.network.mempool_median_fee_per_byte,
+                guard.network.block_reward_grains,
+                guard.network.circulating_supply_grains,
+                guard.network.avg_block_time_secs,
+                guard.network.network_hashrate_hps,
+                guard.network.last_block_timestamp,
             )
         };
 
         let unique_miners: HashSet<&str> = workers.iter().map(|w| w.address.as_str()).collect();
-        let active_worker_list: Vec<WorkerSummaryDto> = workers
-            .iter()
-            .map(|w| WorkerSummaryDto {
-                worker_id: w.worker_id.clone(),
-                address_short: short_addr(&w.address),
-                worker_name: w.worker_name.clone(),
-                reported_hps: w.reported_hps,
-                share_difficulty: w.share_difficulty,
-                best_difficulty: w.round_best_diff,
-            })
-            .collect();
+        let active_workers_count = workers.len();
+
+        // Group active fleet by client agent (`scruple-gui`, `scruple-cli`, `scruple-android`, ...).
+        let mut agent_map: BTreeMap<String, ClientAgentSummaryDto> = BTreeMap::new();
+        for w in &workers {
+            let agent = sanitize_agent(&w.agent);
+            let entry = agent_map.entry(agent.clone()).or_insert(ClientAgentSummaryDto {
+                agent,
+                workers: 0,
+                hashrate_hps: 0,
+                best_difficulty: 0,
+            });
+            entry.workers = entry.workers.saturating_add(1);
+            entry.hashrate_hps = entry.hashrate_hps.saturating_add(w.reported_hps);
+            entry.best_difficulty = entry.best_difficulty.max(w.round_best_diff);
+        }
+        let mut client_agents: Vec<ClientAgentSummaryDto> = agent_map.into_values().collect();
+        client_agents.sort_by(|a, b| {
+            b.workers
+                .cmp(&a.workers)
+                .then_with(|| b.hashrate_hps.cmp(&a.hashrate_hps))
+                .then_with(|| a.agent.cmp(&b.agent))
+        });
+
+        let active_worker_list: Vec<WorkerSummaryDto> = if self.config.expose_public_miners {
+            workers
+                .iter()
+                .map(|w| WorkerSummaryDto {
+                    worker_id: w.worker_id.clone(),
+                    address_short: short_addr(&w.address),
+                    worker_name: w.worker_name.clone(),
+                    agent: sanitize_agent(&w.agent),
+                    reported_hps: w.reported_hps,
+                    share_difficulty: w.share_difficulty,
+                    best_difficulty: w.round_best_diff,
+                    connected_secs: w.connected_at.elapsed().as_secs(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let blocks = self.ledger.list_blocks().unwrap_or_default();
         let blocks_confirmed = blocks
@@ -962,41 +1344,138 @@ impl PoolCoordinator {
                 .cmp(&a.best_difficulty)
                 .then_with(|| b.accepted_shares.cmp(&a.accepted_shares))
         });
-        for m in &mut miners {
-            m.address = short_addr(&m.address);
-        }
-        miners.truncate(20);
+
+        let high_scores: Vec<HighScoreDto> = miners
+            .iter()
+            .filter(|m| m.best_difficulty > 0)
+            .take(20)
+            .enumerate()
+            .map(|(idx, m)| HighScoreDto {
+                rank: idx + 1,
+                best_difficulty: m.best_difficulty,
+                agent: if m.best_difficulty_agent.trim().is_empty() {
+                    "scruple".to_owned()
+                } else {
+                    m.best_difficulty_agent.clone()
+                },
+                timestamp: if m.best_difficulty_at > 0 {
+                    m.best_difficulty_at
+                } else {
+                    m.last_seen
+                },
+            })
+            .collect();
+
+        let top_miners = if self.config.expose_public_miners {
+            let mut pub_miners = miners;
+            for m in &mut pub_miners {
+                m.address = short_addr(&m.address);
+            }
+            pub_miners.truncate(20);
+            pub_miners
+        } else {
+            Vec::new()
+        };
+
+        let net_diff_hashes = work_from_bits(bits)
+            .map(|w| u256_to_f64(&w))
+            .unwrap_or(0.0);
+        let current_effort_pct = if net_diff_hashes > 0.0 {
+            (pool_round_work as f64 / net_diff_hashes) * 100.0
+        } else {
+            0.0
+        };
+        let eff_net_hps = if net_hps > 0 {
+            net_hps
+        } else if net_diff_hashes > 0.0 && self.params.target_block_time_secs > 0 {
+            (net_diff_hashes / (self.params.target_block_time_secs as f64))
+                .round()
+                .max(0.0) as u64
+        } else {
+            0
+        };
+        let pool_network_share_pct = if eff_net_hps > 0 && hps_10m > 0 {
+            ((hps_10m as f64 / eff_net_hps as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        let expected_block_eta_secs = if hps_10m > 0 && net_diff_hashes > 0.0 {
+            (net_diff_hashes / (hps_10m as f64)).round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        let (randomx_epoch, randomx_blocks_until_rotation, randomx_epoch_progress_pct) =
+            compute_randomx_epoch(height);
 
         PoolStatsResponse {
             protocol: PROTOCOL_VERSION.to_string(),
             pool_name: self.config.pool_name.clone(),
             network: format!("{:?}", self.params.network).to_lowercase(),
             fee_bps: self.config.fee_bps,
-            fee_address: self.active_fee_address(),
+            fee_address: if self.config.expose_public_miners {
+                self.active_fee_address()
+            } else {
+                None
+            },
             coinbase_maturity: self.params.coinbase_maturity,
             min_payout_grains: self.config.min_payout_grains,
             height,
             network_target_bits: format!("0x{bits:08x}"),
-            active_workers: workers.len(),
+            active_workers: active_workers_count,
             unique_miners_connected: unique_miners.len(),
-            pool_hashrate_hps: estimated_hps,
+            pool_hashrate_hps: hps_10m,
+            pool_hashrate_1h_hps: hps_1h,
+            uptime_secs: now_secs.saturating_sub(self.started_at_unix),
             round_shares,
+            pool_round_shares,
+            pool_round_work,
+            current_effort_pct,
+            network_difficulty_hashes: net_diff_hashes,
+            network_hashrate_hps: eff_net_hps,
+            pool_network_share_pct,
+            expected_block_eta_secs,
+            avg_block_time_secs: net_avg_blk_time,
+            target_block_time_secs: self.params.target_block_time_secs,
+            last_block_timestamp: net_last_blk_ts,
+            block_reward_grains: net_reward_gr,
+            circulating_supply_grains: net_supply_gr,
+            connected_peers: net_peers,
+            mempool_txs: net_mempool_txs,
+            mempool_bytes: net_mempool_bytes,
+            mempool_median_fee_per_byte: net_mempool_med_fee,
+            randomx_epoch,
+            randomx_blocks_until_rotation,
+            randomx_epoch_progress_pct,
             blocks_found: blocks.len(),
             blocks_confirmed,
             total_paid_grains,
-            top_miners: miners,
+            top_miners,
             active_worker_list,
+            client_agents,
+            high_scores,
+            hashrate_history: history,
         }
     }
 
     pub fn lookup_miner(&self, address: &str) -> MinerLookupResponse {
+        let trimmed = address.trim();
+        if parse_address_for_network(trimmed, self.config.network).is_err() {
+            return MinerLookupResponse {
+                found: false,
+                account: MinerAccount::default(),
+                active_workers: Vec::new(),
+                estimated_pplns_share_pct: 0.0,
+                estimated_next_block_grains: 0,
+            };
+        }
+
         let acct = self
             .ledger
-            .get_miner(address)
+            .get_miner(trimmed)
             .ok()
             .flatten()
             .unwrap_or_else(|| MinerAccount {
-                address: address.to_owned(),
+                address: trimmed.to_owned(),
                 ..MinerAccount::default()
             });
         let found = acct.accepted_shares > 0
@@ -1004,27 +1483,57 @@ impl PoolCoordinator {
             || acct.paid_grains > 0
             || acct.blocks_found > 0;
 
-        let active_workers: Vec<WorkerSummaryDto> = self
-            .inner
-            .lock()
-            .unwrap()
-            .workers
-            .values()
-            .filter(|w| w.address == address)
-            .map(|w| WorkerSummaryDto {
-                worker_id: w.worker_id.clone(),
-                address_short: short_addr(&w.address),
-                worker_name: w.worker_name.clone(),
-                reported_hps: w.reported_hps,
-                share_difficulty: w.share_difficulty,
-                best_difficulty: w.round_best_diff,
-            })
-            .collect();
+        let (active_workers, miner_hps, pool_hps): (Vec<WorkerSummaryDto>, u64, u64) = {
+            let guard = self.inner.lock().unwrap();
+            let list: Vec<WorkerSummaryDto> = guard
+                .workers
+                .values()
+                .filter(|w| w.address == trimmed)
+                .map(|w| WorkerSummaryDto {
+                    worker_id: w.worker_id.clone(),
+                    address_short: short_addr(&w.address),
+                    worker_name: w.worker_name.clone(),
+                    agent: sanitize_agent(&w.agent),
+                    reported_hps: w.reported_hps,
+                    share_difficulty: w.share_difficulty,
+                    best_difficulty: w.round_best_diff,
+                    connected_secs: w.connected_at.elapsed().as_secs(),
+                })
+                .collect();
+            let mh: u64 = list.iter().map(|w| w.reported_hps).sum();
+            let ph: u64 = guard.workers.values().map(|w| w.reported_hps).sum();
+            (list, mh, ph)
+        };
+
+        let (miner_w, total_w) = self
+            .ledger
+            .current_pplns_share_for_address(trimmed, self.config.pplns_shares)
+            .unwrap_or((0, 0));
+        let share_frac = if total_w > 0 {
+            (miner_w as f64) / (total_w as f64)
+        } else if pool_hps > 0 && miner_hps > 0 {
+            (miner_hps as f64) / (pool_hps as f64)
+        } else {
+            0.0
+        };
+        let eff_fee_bps = if self.active_fee_address().is_some() {
+            u64::from(self.config.fee_bps.min(5_000))
+        } else {
+            0
+        };
+        let distributable =
+            BLOCK_REWARD.saturating_sub(BLOCK_REWARD.saturating_mul(eff_fee_bps) / 10_000);
+        let estimated_pplns_share_pct = (share_frac * 100.0).clamp(0.0, 100.0);
+        let estimated_next_block_grains = ((distributable as f64) * share_frac)
+            .round()
+            .clamp(0.0, distributable as f64) as u64;
 
         MinerLookupResponse {
-            found,
+            found: found || !active_workers.is_empty(),
             account: acct,
             active_workers,
+            estimated_pplns_share_pct,
+            estimated_next_block_grains,
         }
     }
 
@@ -1032,7 +1541,12 @@ impl PoolCoordinator {
         let mut out = self.ledger.list_blocks().unwrap_or_default();
         out.truncate(limit);
         for b in &mut out {
-            b.finder_address = short_addr(&b.finder_address);
+            if self.config.expose_public_miners {
+                b.finder_address = short_addr(&b.finder_address);
+            } else {
+                b.finder_address = String::new();
+                b.finder_worker = String::new();
+            }
             b.pplns_weights = BTreeMap::new();
         }
         out
@@ -1041,8 +1555,15 @@ impl PoolCoordinator {
     pub fn recent_payouts(&self, limit: usize) -> Vec<PayoutRecord> {
         let mut out = self.ledger.list_payouts(limit).unwrap_or_default();
         for p in &mut out {
-            for (addr, _) in &mut p.recipients {
-                *addr = short_addr(addr);
+            if p.recipient_count == 0 {
+                p.recipient_count = p.recipients.len();
+            }
+            if self.config.expose_public_miners {
+                for (addr, _) in &mut p.recipients {
+                    *addr = short_addr(addr);
+                }
+            } else {
+                p.recipients.clear();
             }
         }
         out

@@ -87,6 +87,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         template_poll_ms: 250,
         payout_interval_secs: 1,
         wallet_passphrase: None,
+        expose_public_miners: false,
     };
 
     let coord = PoolCoordinator::open(cfg).unwrap();
@@ -122,9 +123,13 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         run_pool_miner(&mcfg, stop_m)
     });
 
+    let mut saw_client_agent = false;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let stats = coord.stats_snapshot();
+        if !stats.client_agents.is_empty() {
+            saw_client_agent = true;
+        }
         if stats.blocks_found >= 3 {
             break;
         }
@@ -135,6 +140,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    assert!(saw_client_agent, "expected active client_agents summary while mining");
 
     stop.store(true, Ordering::SeqCst);
     let mine_stats = miner_thread.join().unwrap().unwrap();
@@ -153,6 +159,28 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         !payouts.is_empty(),
         "expected batch payout transaction after Devnet coinbase maturity"
     );
+    assert!(payouts[0].recipient_count >= 1);
+    assert!(
+        payouts[0].recipients.is_empty(),
+        "public payout recipients must be redacted by default"
+    );
+
+    let snap = coord.stats_snapshot();
+    assert!(
+        snap.top_miners.is_empty() && snap.active_worker_list.is_empty(),
+        "public stats should redact miner addresses/worker names by default"
+    );
+    assert!(!snap.high_scores.is_empty());
+    assert!(snap.network_difficulty_hashes > 0.0);
+
+    let pub_blocks = coord.recent_blocks(10);
+    assert!(!pub_blocks.is_empty());
+    assert!(pub_blocks.iter().all(|b| b.finder_address.is_empty() && b.finder_worker.is_empty()));
+
+    let full_lookup = coord.lookup_miner(&miner_addr);
+    assert!(full_lookup.found);
+    let prefix_lookup = coord.lookup_miner(&miner_addr[..10]);
+    assert!(!prefix_lookup.found);
 
     // Confirm the mempool payout transaction by mining 1 extra block directly on the node.
     let mut pow = RandomXEngine::new();
