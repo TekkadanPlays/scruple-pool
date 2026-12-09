@@ -8,11 +8,12 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use scruple::crypto::parse_address_for_network;
 use scruple::pool::{PoolClientMsg, PoolServerMsg, PROTOCOL_VERSION};
 use scruple::pow::difficulty_to_target;
 
-use crate::coordinator::{now_unix_secs, BlockTemplateJob, PoolCoordinator};
+use crate::coordinator::{
+    canonicalize_pool_address, now_unix_secs, BlockTemplateJob, PoolCoordinator,
+};
 
 const MAX_WS_MSG_BYTES: usize = 16 * 1024;
 
@@ -82,7 +83,7 @@ fn job_to_server_msg(
         height: job.height,
         header_hex: hex::encode(job.block.header.to_bytes()),
         seed_hash: hex::encode(job.seed),
-        network_target_bits: job.block.header.target_bits,
+        network_target_bits: Some(job.block.header.target_bits),
         share_target_hex: hex::encode(share_target.to_be_bytes()),
         share_difficulty: share_difficulty.max(1),
         nonce_start,
@@ -144,21 +145,23 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
         return;
     }
 
-    let addr_trimmed = address.trim().to_owned();
-    if let Err(e) = parse_address_for_network(&addr_trimmed, coord.config.network) {
-        let _ = send_json(
-            &mut ws,
-            &PoolServerMsg::Error {
-                code: "invalid_address".into(),
-                message: format!("invalid reward address for {:?}: {e}", coord.config.network),
-            },
-        )
-        .await;
-        return;
-    }
+    let canon_addr = match canonicalize_pool_address(&address, coord.config.network) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = send_json(
+                &mut ws,
+                &PoolServerMsg::Error {
+                    code: "invalid_address".into(),
+                    message: format!("invalid reward address for {:?}: {e}", coord.config.network),
+                },
+            )
+            .await;
+            return;
+        }
+    };
 
     let worker_state = coord.register_worker(
-        addr_trimmed.clone(),
+        canon_addr.clone(),
         if worker.trim().is_empty() {
             "default".into()
         } else {
@@ -237,12 +240,12 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                             PoolClientMsg::Ping { ts, reported_hps } => {
                                 let adjusted_diff = coord.update_worker_hps(&worker_id, reported_hps);
                                 let stats = coord.stats_snapshot();
-                                let acct = coord.ledger.get_miner(&addr_trimmed).ok().flatten().unwrap_or_default();
+                                let acct = coord.ledger.get_miner(&canon_addr).ok().flatten().unwrap_or_default();
                                 let pong = PoolServerMsg::Pong {
                                     ts: if ts == 0 { now_unix_secs() } else { ts },
-                                    pool_hps: stats.pool_hashrate_hps,
-                                    workers: stats.active_workers,
-                                    pending_grains: acct.pending_grains,
+                                    pool_hps: Some(stats.pool_hashrate_hps),
+                                    workers: Some(stats.active_workers),
+                                    pending_grains: Some(acct.pending_grains),
                                 };
                                 if !send_json(&mut ws, &pong).await {
                                     break;
@@ -263,11 +266,11 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                                     req_id,
                                     accepted: out.accepted,
                                     block_found: out.block_found,
-                                    share_difficulty: out.share_difficulty,
-                                    pending_grains: out.account.pending_grains,
-                                    paid_grains: out.account.paid_grains,
-                                    accepted_shares: out.account.accepted_shares,
-                                    rejected_shares: out.account.rejected_shares,
+                                    share_difficulty: Some(out.share_difficulty),
+                                    pending_grains: Some(out.account.pending_grains),
+                                    paid_grains: Some(out.account.paid_grains),
+                                    accepted_shares: Some(out.account.accepted_shares),
+                                    rejected_shares: Some(out.account.rejected_shares),
                                     reason: out.reason,
                                 };
                                 if !send_json(&mut ws, &ack).await {

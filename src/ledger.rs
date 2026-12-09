@@ -568,4 +568,252 @@ impl PoolLedger {
         tx.commit()?;
         Ok(payout_rec)
     }
+
+    /// Migrate any legacy `xsl1:<64-hex>` keys/records to canonical Bech32m (`xsl1p...`) inside a
+    /// single ACID transaction, merging split miner balances and unsettled PPLNS weights safely.
+    pub fn migrate_legacy_addresses(
+        &self,
+        network: scruple::params::Network,
+    ) -> Result<usize, LedgerError> {
+        fn canonicalize(raw: &str, network: scruple::params::Network) -> Option<String> {
+            let trimmed = raw.trim();
+            scruple::crypto::parse_address_for_network(trimmed, network)
+                .ok()
+                .map(|(ver, hash, _)| scruple::crypto::format_address_bech32m(network, ver, &hash))
+        }
+
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let mut migrated: usize = 0;
+        {
+            // 1. Merge split/legacy MinerAccount rows into canonical Bech32m keys.
+            let mut miners = tx.open_table(MINERS_TABLE)?;
+            let mut groups: BTreeMap<String, Vec<(String, MinerAccount)>> = BTreeMap::new();
+            {
+                for item in miners.iter()? {
+                    let (k, v) = item?;
+                    let key_str = k.value().to_owned();
+                    let acct: MinerAccount = serde_json::from_slice(v.value())?;
+                    let canon = canonicalize(&key_str, network).unwrap_or_else(|| key_str.clone());
+                    groups.entry(canon).or_default().push((key_str, acct));
+                }
+            }
+            for (canon, entries) in groups {
+                let already_clean =
+                    entries.len() == 1 && entries[0].0 == canon && entries[0].1.address == canon;
+                if already_clean {
+                    continue;
+                }
+                let mut merged = MinerAccount {
+                    address: canon.clone(),
+                    ..MinerAccount::default()
+                };
+                for (orig_key, acct) in &entries {
+                    miners.remove(orig_key.as_str())?;
+                    merged.pending_grains =
+                        merged.pending_grains.saturating_add(acct.pending_grains);
+                    merged.paid_grains = merged.paid_grains.saturating_add(acct.paid_grains);
+                    merged.accepted_shares =
+                        merged.accepted_shares.saturating_add(acct.accepted_shares);
+                    merged.rejected_shares =
+                        merged.rejected_shares.saturating_add(acct.rejected_shares);
+                    merged.blocks_found = merged.blocks_found.saturating_add(acct.blocks_found);
+                    if acct.best_difficulty > merged.best_difficulty {
+                        merged.best_difficulty = acct.best_difficulty;
+                        merged.best_difficulty_agent = acct.best_difficulty_agent.clone();
+                        merged.best_difficulty_at = acct.best_difficulty_at;
+                    }
+                    merged.last_seen = merged.last_seen.max(acct.last_seen);
+                }
+                let mbytes = serde_json::to_vec(&merged)?;
+                miners.insert(canon.as_str(), mbytes.as_slice())?;
+                migrated = migrated.saturating_add(entries.len());
+            }
+
+            // 2. Rewrite legacy ShareRecord addresses so PPLNS snapshots group by canonical address.
+            let mut shares = tx.open_table(SHARES_TABLE)?;
+            let mut share_updates: Vec<(u64, ShareRecord)> = Vec::new();
+            {
+                for item in shares.iter()? {
+                    let (seq, v) = item?;
+                    let mut rec: ShareRecord = serde_json::from_slice(v.value())?;
+                    if let Some(canon) = canonicalize(&rec.address, network) {
+                        if canon != rec.address {
+                            rec.address = canon;
+                            share_updates.push((seq.value(), rec));
+                        }
+                    }
+                }
+            }
+            for (seq, rec) in share_updates {
+                let sbytes = serde_json::to_vec(&rec)?;
+                shares.insert(seq, sbytes.as_slice())?;
+                migrated = migrated.saturating_add(1);
+            }
+
+            // 3. Rewrite PoolBlockRecord finder_address and collapse legacy PPLNS weight keys.
+            let mut blocks = tx.open_table(BLOCKS_TABLE)?;
+            let mut block_updates: Vec<(u64, PoolBlockRecord)> = Vec::new();
+            {
+                for item in blocks.iter()? {
+                    let (h, v) = item?;
+                    let mut blk: PoolBlockRecord = serde_json::from_slice(v.value())?;
+                    let mut changed = false;
+                    if !blk.finder_address.is_empty() {
+                        if let Some(canon) = canonicalize(&blk.finder_address, network) {
+                            if canon != blk.finder_address {
+                                blk.finder_address = canon;
+                                changed = true;
+                            }
+                        }
+                    }
+                    let mut new_weights: BTreeMap<String, u128> = BTreeMap::new();
+                    for (addr, weight) in &blk.pplns_weights {
+                        let key = canonicalize(addr, network).unwrap_or_else(|| addr.clone());
+                        let entry = new_weights.entry(key).or_insert(0);
+                        *entry = entry.saturating_add(*weight);
+                    }
+                    if new_weights != blk.pplns_weights {
+                        blk.pplns_weights = new_weights;
+                        changed = true;
+                    }
+                    if changed {
+                        block_updates.push((h.value(), blk));
+                    }
+                }
+            }
+            for (h, blk) in block_updates {
+                let bbytes = serde_json::to_vec(&blk)?;
+                blocks.insert(h, bbytes.as_slice())?;
+                migrated = migrated.saturating_add(1);
+            }
+        }
+        tx.commit()?;
+        Ok(migrated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple::crypto::format_address_bech32m;
+    use scruple::params::Network;
+
+    #[test]
+    fn migrate_legacy_addresses_merges_balances_shares_and_weights_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_pool_mig_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ledger = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        let hash = [0x11u8; 32];
+        let legacy = format!("xsl1:{}", hex::encode(hash));
+        let bech = format_address_bech32m(Network::Mainnet, 1, &hash);
+        assert_ne!(legacy, bech);
+
+        // Record shares, accepted work, rejected work, and blocks split across legacy and bech32m.
+        ledger
+            .record_accepted_share(&legacy, "rig1", "scruple-cli", 100, 100, 10, 1000, 100)
+            .unwrap();
+        ledger
+            .record_accepted_share(&bech, "rig2", "scruple-gui", 250, 250, 11, 1005, 100)
+            .unwrap();
+        ledger.record_rejected_share(&legacy, 1006).unwrap();
+
+        let blk = ledger
+            .record_found_block(
+                12,
+                "deadbeef",
+                1_000_000_000,
+                &legacy,
+                "rig1",
+                1010,
+                100,
+                350,
+                500,
+            )
+            .unwrap();
+        assert_eq!(blk.finder_address, legacy);
+        assert_eq!(blk.pplns_weights.get(&legacy).copied(), Some(100));
+        assert_eq!(blk.pplns_weights.get(&bech).copied(), Some(250));
+
+        // Seed differing balances & best difficulty under both keys directly in MINERS_TABLE.
+        {
+            let _g = ledger.write_lock.lock().unwrap();
+            let tx = ledger.db.begin_write().unwrap();
+            {
+                let mut miners = tx.open_table(MINERS_TABLE).unwrap();
+                let m_legacy = MinerAccount {
+                    address: legacy.clone(),
+                    pending_grains: 400_000,
+                    paid_grains: 100_000,
+                    accepted_shares: 1,
+                    rejected_shares: 1,
+                    best_difficulty: 999,
+                    best_difficulty_agent: "scruple-cli".into(),
+                    best_difficulty_at: 1001,
+                    blocks_found: 1,
+                    last_seen: 1010,
+                };
+                let m_bech = MinerAccount {
+                    address: bech.clone(),
+                    pending_grains: 600_000,
+                    paid_grains: 250_000,
+                    accepted_shares: 1,
+                    rejected_shares: 0,
+                    best_difficulty: 250,
+                    best_difficulty_agent: "scruple-gui".into(),
+                    best_difficulty_at: 1005,
+                    blocks_found: 0,
+                    last_seen: 1015,
+                };
+                miners
+                    .insert(
+                        legacy.as_str(),
+                        serde_json::to_vec(&m_legacy).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                miners
+                    .insert(
+                        bech.as_str(),
+                        serde_json::to_vec(&m_bech).unwrap().as_slice(),
+                    )
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let moved = ledger.migrate_legacy_addresses(Network::Mainnet).unwrap();
+        assert!(moved >= 4);
+
+        // Old legacy key removed; Bech32m holds merged totals and highest difficulty metadata.
+        assert!(ledger.get_miner(&legacy).unwrap().is_none());
+        let merged = ledger.get_miner(&bech).unwrap().expect("canonical miner");
+        assert_eq!(merged.address, bech);
+        assert_eq!(merged.pending_grains, 1_000_000);
+        assert_eq!(merged.paid_grains, 350_000);
+        assert_eq!(merged.accepted_shares, 2);
+        assert_eq!(merged.rejected_shares, 1);
+        assert_eq!(merged.blocks_found, 1);
+        assert_eq!(merged.best_difficulty, 999);
+        assert_eq!(merged.best_difficulty_agent, "scruple-cli");
+        assert_eq!(merged.last_seen, 1015);
+
+        let blks = ledger.list_blocks().unwrap();
+        assert_eq!(blks.len(), 1);
+        assert_eq!(blks[0].finder_address, bech);
+        assert_eq!(blks[0].pplns_weights.len(), 1);
+        assert_eq!(blks[0].pplns_weights.get(&bech).copied(), Some(350));
+
+        // Second pass must be a clean no-op.
+        assert_eq!(
+            ledger.migrate_legacy_addresses(Network::Mainnet).unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

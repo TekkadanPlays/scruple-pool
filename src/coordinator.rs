@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use scruple::crypto::{format_address_bech32m, parse_address_for_network, Hash32};
-use scruple::params::{Network, NetworkParams, BLOCK_REWARD, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH};
+use scruple::params::{
+    Network, NetworkParams, BLOCK_REWARD, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH,
+};
 use scruple::pool::PROTOCOL_VERSION;
 use scruple::pow::{
     effective_share_target, hash_difficulty_approx, hash_meets_target, work_from_bits,
@@ -298,7 +300,11 @@ impl CoordinatorInner {
                 .map(|t| now_secs.saturating_sub(t).clamp(20, 600))
                 .unwrap_or(600);
             let s = sum_10m / win;
-            if s > 0 { s } else { reported_sum }
+            if s > 0 {
+                s
+            } else {
+                reported_sum
+            }
         } else {
             reported_sum
         };
@@ -307,7 +313,11 @@ impl CoordinatorInner {
                 .map(|t| now_secs.saturating_sub(t).clamp(20, 3600))
                 .unwrap_or(3600);
             let s = sum_1h / win;
-            if s > 0 { s } else { hps_10m }
+            if s > 0 {
+                s
+            } else {
+                hps_10m
+            }
         } else {
             hps_10m
         };
@@ -406,6 +416,14 @@ pub fn format_network_address(ver: u8, hash: &Hash32, network: Network) -> Strin
     format_address_bech32m(network, ver, hash)
 }
 
+/// Parse an address (legacy `xsl1:<64-hex>` or Bech32m `xsl1p...`) for `network` and return its
+/// canonical Bech32m encoding.
+pub fn canonicalize_pool_address(raw: &str, network: Network) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let (ver, hash, _) = parse_address_for_network(trimmed, network).map_err(|e| e.to_string())?;
+    Ok(format_address_bech32m(network, ver, &hash))
+}
+
 fn short_addr(addr: &str) -> String {
     if addr.len() <= 20 {
         addr.to_owned()
@@ -462,6 +480,12 @@ impl PoolCoordinator {
         let params = NetworkParams::for_network(config.network);
         let ledger = PoolLedger::open(&config.data_dir.join("pool.redb"))
             .map_err(|e| format!("open pool ledger: {e}"))?;
+        let migrated = ledger
+            .migrate_legacy_addresses(config.network)
+            .map_err(|e| format!("migrate legacy addresses: {e}"))?;
+        if migrated > 0 {
+            eprintln!("[pool] canonicalized {migrated} legacy ledger record(s) to Bech32m");
+        }
         let wallet_path = config.data_dir.join("pool-wallet.json");
         let mnem_path = config.data_dir.join("pool-wallet.mnemonic");
         let wallet_state = load_or_create_wallet(
@@ -558,19 +582,19 @@ impl PoolCoordinator {
     pub fn active_fee_address(&self) -> Option<String> {
         if let Some(ref raw) = self.config.fee_address {
             let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && parse_address_for_network(trimmed, self.config.network).is_ok()
-            {
-                return Some(trimmed.to_owned());
+            if !trimmed.is_empty() {
+                if let Ok(canon) = canonicalize_pool_address(trimmed, self.config.network) {
+                    return Some(canon);
+                }
             }
         }
         if let Some(ref path) = self.config.fee_address_file {
             if let Ok(raw) = fs::read_to_string(path) {
                 let trimmed = raw.trim();
-                if !trimmed.is_empty()
-                    && parse_address_for_network(trimmed, self.config.network).is_ok()
-                {
-                    return Some(trimmed.to_owned());
+                if !trimmed.is_empty() {
+                    if let Ok(canon) = canonicalize_pool_address(trimmed, self.config.network) {
+                        return Some(canon);
+                    }
                 }
             }
         }
@@ -632,6 +656,8 @@ impl PoolCoordinator {
         } else {
             base_diff
         };
+        let address = canonicalize_pool_address(&address, self.config.network)
+            .unwrap_or_else(|_| address.trim().to_owned());
         let now = Instant::now();
         let w = ConnectedWorker {
             worker_id: worker_id.clone(),
@@ -1295,12 +1321,14 @@ impl PoolCoordinator {
         let mut agent_map: BTreeMap<String, ClientAgentSummaryDto> = BTreeMap::new();
         for w in &workers {
             let agent = sanitize_agent(&w.agent);
-            let entry = agent_map.entry(agent.clone()).or_insert(ClientAgentSummaryDto {
-                agent,
-                workers: 0,
-                hashrate_hps: 0,
-                best_difficulty: 0,
-            });
+            let entry = agent_map
+                .entry(agent.clone())
+                .or_insert(ClientAgentSummaryDto {
+                    agent,
+                    workers: 0,
+                    hashrate_hps: 0,
+                    best_difficulty: 0,
+                });
             entry.workers = entry.workers.saturating_add(1);
             entry.hashrate_hps = entry.hashrate_hps.saturating_add(w.reported_hps);
             entry.best_difficulty = entry.best_difficulty.max(w.round_best_diff);
@@ -1377,9 +1405,7 @@ impl PoolCoordinator {
             Vec::new()
         };
 
-        let net_diff_hashes = work_from_bits(bits)
-            .map(|w| u256_to_f64(&w))
-            .unwrap_or(0.0);
+        let net_diff_hashes = work_from_bits(bits).map(|w| u256_to_f64(&w)).unwrap_or(0.0);
         let current_effort_pct = if net_diff_hashes > 0.0 {
             (pool_round_work as f64 / net_diff_hashes) * 100.0
         } else {
@@ -1400,7 +1426,9 @@ impl PoolCoordinator {
             0.0
         };
         let expected_block_eta_secs = if hps_10m > 0 && net_diff_hashes > 0.0 {
-            (net_diff_hashes / (hps_10m as f64)).round().min(u64::MAX as f64) as u64
+            (net_diff_hashes / (hps_10m as f64))
+                .round()
+                .min(u64::MAX as f64) as u64
         } else {
             0
         };
@@ -1458,8 +1486,7 @@ impl PoolCoordinator {
     }
 
     pub fn lookup_miner(&self, address: &str) -> MinerLookupResponse {
-        let trimmed = address.trim();
-        if parse_address_for_network(trimmed, self.config.network).is_err() {
+        let Ok(canon) = canonicalize_pool_address(address, self.config.network) else {
             return MinerLookupResponse {
                 found: false,
                 account: MinerAccount::default(),
@@ -1467,15 +1494,15 @@ impl PoolCoordinator {
                 estimated_pplns_share_pct: 0.0,
                 estimated_next_block_grains: 0,
             };
-        }
+        };
 
         let acct = self
             .ledger
-            .get_miner(trimmed)
+            .get_miner(&canon)
             .ok()
             .flatten()
             .unwrap_or_else(|| MinerAccount {
-                address: trimmed.to_owned(),
+                address: canon.clone(),
                 ..MinerAccount::default()
             });
         let found = acct.accepted_shares > 0
@@ -1488,7 +1515,7 @@ impl PoolCoordinator {
             let list: Vec<WorkerSummaryDto> = guard
                 .workers
                 .values()
-                .filter(|w| w.address == trimmed)
+                .filter(|w| w.address == canon)
                 .map(|w| WorkerSummaryDto {
                     worker_id: w.worker_id.clone(),
                     address_short: short_addr(&w.address),
@@ -1507,7 +1534,7 @@ impl PoolCoordinator {
 
         let (miner_w, total_w) = self
             .ledger
-            .current_pplns_share_for_address(trimmed, self.config.pplns_shares)
+            .current_pplns_share_for_address(&canon, self.config.pplns_shares)
             .unwrap_or((0, 0));
         let share_frac = if total_w > 0 {
             (miner_w as f64) / (total_w as f64)
@@ -1567,5 +1594,60 @@ impl PoolCoordinator {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn canonicalize_and_lookup_miner_resolves_legacy_and_bech32m_equally() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_coord_canon_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let hash = [0x22u8; 32];
+        let legacy = format!("xsl1:{}", hex::encode(hash));
+        let bech = format_address_bech32m(Network::Mainnet, 1, &hash);
+
+        assert_eq!(
+            canonicalize_pool_address(&format!("  {legacy}  "), Network::Mainnet).unwrap(),
+            bech
+        );
+        assert_eq!(
+            canonicalize_pool_address(&bech, Network::Mainnet).unwrap(),
+            bech
+        );
+
+        let mut cfg = PoolConfig::try_parse_from(["scruple-pool", "--network", "mainnet"]).unwrap();
+        cfg.data_dir = dir.clone();
+        cfg.fee_address = Some(legacy.clone());
+
+        let coord = PoolCoordinator::open(cfg).unwrap();
+        assert_eq!(coord.active_fee_address().as_deref(), Some(bech.as_str()));
+
+        let w = coord.register_worker(legacy.clone(), "rig1".into(), "scruple-cli".into(), 1200);
+        assert_eq!(w.address, bech);
+        coord
+            .ledger
+            .record_accepted_share(&bech, "rig1", "scruple-cli", 500, 500, 1, 2000, 100)
+            .unwrap();
+
+        let from_legacy = coord.lookup_miner(&legacy);
+        let from_bech = coord.lookup_miner(&bech);
+        assert!(from_legacy.found);
+        assert_eq!(from_legacy.account.address, bech);
+        assert_eq!(from_legacy.account.accepted_shares, 1);
+        assert_eq!(from_bech.account.address, bech);
+        assert_eq!(from_bech.account.accepted_shares, 1);
+        assert_eq!(from_legacy.active_workers.len(), 1);
+        assert_eq!(from_bech.active_workers.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
