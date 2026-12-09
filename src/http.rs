@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use scruple::pool::{PoolClientMsg, PoolServerMsg, PROTOCOL_VERSION};
-use scruple::pow::difficulty_to_target;
+use scruple::pow::{difficulty_to_target, effective_share_target};
 
 use crate::coordinator::{
     canonicalize_pool_address, now_unix_secs, BlockTemplateJob, PoolCoordinator,
@@ -77,7 +77,9 @@ fn job_to_server_msg(
     nonce_end: u64,
     clean_jobs: bool,
 ) -> PoolServerMsg {
-    let share_target = difficulty_to_target(share_difficulty.max(1));
+    let share_target =
+        effective_share_target(share_difficulty.max(1), job.block.header.target_bits)
+            .unwrap_or_else(|_| difficulty_to_target(share_difficulty.max(1)));
     PoolServerMsg::Job {
         job_id: job.job_id.clone(),
         height: job.height,
