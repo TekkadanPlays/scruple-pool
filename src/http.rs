@@ -257,11 +257,16 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
     }
 
     let mut job_rx = coord.job_tx.subscribe();
-    let mut keepalive = tokio::time::interval(Duration::from_secs(60));
+    let mut keepalive = tokio::time::interval(coord.config.keepalive_interval());
+    let idle_limit = coord.config.worker_idle_timeout();
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
+                if last_rx.elapsed() > idle_limit {
+                    break;
+                }
                 if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
@@ -284,6 +289,7 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                 }
             }
             incoming = ws.recv() => {
+                last_rx = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         let Ok(cmsg) = serde_json::from_str::<PoolClientMsg>(&txt) else {

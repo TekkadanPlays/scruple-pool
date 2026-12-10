@@ -87,6 +87,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         max_conns_per_ip: 16,
         template_poll_ms: 250,
         payout_interval_secs: 1,
+        worker_idle_secs: 90,
         wallet_passphrase: None,
         expose_public_miners: false,
     };
@@ -180,6 +181,15 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
 
     let full_lookup = coord.lookup_miner(&miner_addr);
     assert!(full_lookup.found);
+    let rig = full_lookup
+        .worker_totals
+        .iter()
+        .find(|w| w.worker_name == "test-rig")
+        .expect("per worker totals for the mining rig");
+    assert!(rig.accepted_shares >= 3);
+    assert_eq!(rig.accepted_shares, miner_acct.accepted_shares);
+    assert_eq!(rig.rejected_shares, miner_acct.rejected_shares);
+    assert!(!rig.online);
     let prefix_lookup = coord.lookup_miner(&miner_addr[..10]);
     assert!(!prefix_lookup.found);
 

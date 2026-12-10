@@ -87,6 +87,9 @@ pub struct PoolConfig {
     #[arg(long, env = "SCRUPLE_POOL_PAYOUT_INTERVAL_SECS", default_value_t = 15)]
     pub payout_interval_secs: u64,
 
+    #[arg(long, env = "SCRUPLE_POOL_WORKER_IDLE_SECS", default_value_t = 90)]
+    pub worker_idle_secs: u64,
+
     /// Wallet passphrase for `<data-dir>/pool-wallet.json` (prefer env `SCRUPLE_POOL_WALLET_PASSPHRASE` or unencrypted 0600 key inside private volume)
     #[arg(long, env = "SCRUPLE_POOL_WALLET_PASSPHRASE")]
     pub wallet_passphrase: Option<String>,
@@ -101,6 +104,15 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn worker_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.worker_idle_secs.max(1))
+    }
+
+    pub fn keepalive_interval(&self) -> Duration {
+        let idle = self.worker_idle_timeout();
+        (idle / 3).clamp(Duration::from_millis(500), Duration::from_secs(15))
+    }
+
     pub fn pplns_window_work(&self, expected_block_work: u64) -> u64 {
         expected_block_work.saturating_mul(self.pplns_window_factor)
     }

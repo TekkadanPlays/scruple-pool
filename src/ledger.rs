@@ -19,6 +19,7 @@ const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const META_NEXT_SHARE_SEQ: &str = "next_share_seq";
 const META_NEXT_PAYOUT_SEQ: &str = "next_payout_seq";
 const HISTORY_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("hashrate_history");
+const WORKER_STATS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("worker_stats");
 pub const HISTORY_STEP_SECS: u64 = 300;
 
 #[derive(Debug, Error)]
@@ -167,6 +168,37 @@ fn pplns_weights_from<T: ReadableTable<u64, &'static [u8]>>(
     Ok(weights)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerStats {
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub accepted_work: u64,
+    pub last_share_at: u64,
+}
+
+pub fn worker_key(address: &str, worker: &str) -> String {
+    format!("{address}\u{1f}{}", worker.trim())
+}
+
+fn update_worker_stats(
+    table: &mut redb::Table<&str, &[u8]>,
+    address: &str,
+    worker: &str,
+    timestamp: u64,
+    apply: impl FnOnce(&mut WorkerStats),
+) -> Result<(), LedgerError> {
+    let key = worker_key(address, worker);
+    let mut stats: WorkerStats = match table.get(key.as_str())? {
+        Some(v) => serde_json::from_slice(v.value())?,
+        None => WorkerStats::default(),
+    };
+    apply(&mut stats);
+    stats.last_share_at = timestamp;
+    let bytes = serde_json::to_vec(&stats)?;
+    table.insert(key.as_str(), bytes.as_slice())?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HistorySample {
     pub timestamp: u64,
@@ -231,6 +263,7 @@ impl PoolLedger {
             }
             let _ = tx.open_table(PENDING_PAYOUTS_TABLE)?;
             let _ = tx.open_table(HISTORY_TABLE)?;
+            let _ = tx.open_table(WORKER_STATS_TABLE)?;
             let _ = tx.open_table(MINERS_TABLE)?;
             let _ = tx.open_table(PAYOUTS_TABLE)?;
             let _ = tx.open_table(META_TABLE)?;
@@ -307,6 +340,11 @@ impl PoolLedger {
                 },
             };
             miner.accepted_shares = miner.accepted_shares.saturating_add(1);
+            let mut worker_stats = tx.open_table(WORKER_STATS_TABLE)?;
+            update_worker_stats(&mut worker_stats, address, worker, timestamp, |s| {
+                s.accepted_shares = s.accepted_shares.saturating_add(1);
+                s.accepted_work = s.accepted_work.saturating_add(difficulty.max(1));
+            })?;
             if roll_diff > miner.best_difficulty || (miner.best_difficulty == 0 && roll_diff > 0) {
                 miner.best_difficulty = roll_diff;
                 miner.best_difficulty_agent = clean_agent;
@@ -328,12 +366,17 @@ impl PoolLedger {
     pub fn record_rejected_share(
         &self,
         address: &str,
+        worker: &str,
         timestamp: u64,
     ) -> Result<MinerAccount, LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
         let mut miner;
         {
+            let mut worker_stats = tx.open_table(WORKER_STATS_TABLE)?;
+            update_worker_stats(&mut worker_stats, address, worker, timestamp, |s| {
+                s.rejected_shares = s.rejected_shares.saturating_add(1);
+            })?;
             let mut miners = tx.open_table(MINERS_TABLE)?;
             miner = match miners.get(address)? {
                 Some(v) => serde_json::from_slice(v.value())?,
@@ -482,6 +525,21 @@ impl PoolLedger {
         let weights = pplns_weights_from(&table, pplns_max_shares, pplns_window_work)?;
         let total: u128 = weights.values().copied().sum();
         Ok((weights.get(address).copied().unwrap_or(0), total))
+    }
+
+    pub fn worker_stats_for(&self, address: &str) -> Result<BTreeMap<String, WorkerStats>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(WORKER_STATS_TABLE)?;
+        let prefix = format!("{address}\u{1f}");
+        let mut out = BTreeMap::new();
+        for item in table.range(prefix.as_str()..)? {
+            let (k, v) = item?;
+            let Some(name) = k.value().strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            out.insert(name.to_owned(), serde_json::from_slice(v.value())?);
+        }
+        Ok(out)
     }
 
     pub fn record_history_sample(&self, sample: HistorySample) -> Result<bool, LedgerError> {
@@ -939,6 +997,54 @@ mod tests {
     }
 
     #[test]
+    fn worker_stats_split_by_worker_and_survive_reopen() {
+        let (l, dir) = open_ledger("workerstats");
+        l.record_accepted_share("addr", "rig-a", "a", 100, 100, 1, 10, 1000).unwrap();
+        l.record_accepted_share("addr", "rig-a", "a", 300, 300, 1, 20, 1000).unwrap();
+        l.record_accepted_share("addr", "rig-b", "a", 50, 50, 1, 30, 1000).unwrap();
+        l.record_rejected_share("addr", "rig-a", 40).unwrap();
+        l.record_rejected_share("addr", "rig-c", 50).unwrap();
+        l.record_accepted_share("addr2", "rig-a", "a", 7, 7, 1, 60, 1000).unwrap();
+        drop(l);
+        let l = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        let stats = l.worker_stats_for("addr").unwrap();
+        assert_eq!(stats.len(), 3);
+        let a = &stats["rig-a"];
+        assert_eq!((a.accepted_shares, a.rejected_shares, a.accepted_work, a.last_share_at), (2, 1, 400, 40));
+        assert_eq!((stats["rig-b"].accepted_shares, stats["rig-b"].rejected_shares), (1, 0));
+        assert_eq!((stats["rig-c"].accepted_shares, stats["rig-c"].rejected_shares), (0, 1));
+        assert_eq!(l.worker_stats_for("addr2").unwrap().len(), 1);
+        assert!(l.worker_stats_for("nobody").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_stats_add_up_to_the_miner_totals() {
+        let (l, dir) = open_ledger("workertotals");
+        for w in ["a", "b", "a", "c"] {
+            l.record_accepted_share("addr", w, "x", 10, 10, 1, 5, 1000).unwrap();
+        }
+        l.record_rejected_share("addr", "b", 6).unwrap();
+        l.record_rejected_share("addr", "d", 7).unwrap();
+        let miner = l.get_miner("addr").unwrap().unwrap();
+        let stats = l.worker_stats_for("addr").unwrap();
+        assert_eq!(stats.values().map(|s| s.accepted_shares).sum::<u64>(), miner.accepted_shares);
+        assert_eq!(stats.values().map(|s| s.rejected_shares).sum::<u64>(), miner.rejected_shares);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_names_with_padding_share_one_counter() {
+        let (l, dir) = open_ledger("workertrim");
+        l.record_accepted_share("addr", "rig", "x", 10, 10, 1, 5, 1000).unwrap();
+        l.record_rejected_share("addr", " rig ", 6).unwrap();
+        let stats = l.worker_stats_for("addr").unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats["rig"].rejected_shares, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn history_keeps_one_sample_per_bucket_and_survives_reopen() {
         let (l, dir) = open_ledger("history");
         let s = |t: u64, hps: u64| HistorySample {
@@ -1250,7 +1356,7 @@ mod tests {
         ledger
             .record_accepted_share(&bech, "rig2", "scruple-gui", 250, 250, 11, 1005, 100)
             .unwrap();
-        ledger.record_rejected_share(&legacy, 1006).unwrap();
+        ledger.record_rejected_share(&legacy, "rig1", 1006).unwrap();
 
         let blk = ledger
             .record_found_block(

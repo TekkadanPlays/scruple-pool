@@ -179,10 +179,22 @@ pub struct PoolStatsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTotalsDto {
+    pub worker_name: String,
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub accepted_work: u64,
+    pub last_share_at: u64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinerLookupResponse {
     pub found: bool,
     pub account: MinerAccount,
     pub active_workers: Vec<WorkerSummaryDto>,
+    #[serde(default)]
+    pub worker_totals: Vec<WorkerTotalsDto>,
     #[serde(default)]
     pub estimated_pplns_share_pct: f64,
     #[serde(default)]
@@ -963,7 +975,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -983,7 +995,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1001,7 +1013,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1033,7 +1045,7 @@ impl PoolCoordinator {
             Ok(Err(e)) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1046,7 +1058,7 @@ impl PoolCoordinator {
             Err(e) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1063,7 +1075,7 @@ impl PoolCoordinator {
             Err(e) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1086,7 +1098,7 @@ impl PoolCoordinator {
                 _ => {
                     let acct = self
                         .ledger
-                        .record_rejected_share(&worker.address, now_secs)
+                        .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                         .unwrap_or_default();
                     return ShareSubmitOutcome {
                         accepted: false,
@@ -1100,7 +1112,7 @@ impl PoolCoordinator {
         } else {
             let acct = self
                 .ledger
-                .record_rejected_share(&worker.address, now_secs)
+                .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                 .unwrap_or_default();
             return ShareSubmitOutcome {
                 accepted: false,
@@ -1559,6 +1571,7 @@ impl PoolCoordinator {
                 found: false,
                 account: MinerAccount::default(),
                 active_workers: Vec::new(),
+                worker_totals: Vec::new(),
                 estimated_pplns_share_pct: 0.0,
                 estimated_next_block_grains: 0,
             };
@@ -1630,10 +1643,36 @@ impl PoolCoordinator {
             .round()
             .clamp(0.0, distributable as f64) as u64;
 
+        let online_names: HashSet<String> = active_workers
+            .iter()
+            .map(|w| w.worker_name.trim().to_owned())
+            .collect();
+        let mut worker_totals: Vec<WorkerTotalsDto> = self
+            .ledger
+            .worker_stats_for(&canon)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, s)| WorkerTotalsDto {
+                online: online_names.contains(&name),
+                worker_name: name,
+                accepted_shares: s.accepted_shares,
+                rejected_shares: s.rejected_shares,
+                accepted_work: s.accepted_work,
+                last_share_at: s.last_share_at,
+            })
+            .collect();
+        worker_totals.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then(b.accepted_shares.cmp(&a.accepted_shares))
+                .then(a.worker_name.cmp(&b.worker_name))
+        });
+
         MinerLookupResponse {
             found: found || !active_workers.is_empty(),
             account: acct,
             active_workers,
+            worker_totals,
             estimated_pplns_share_pct,
             estimated_next_block_grains,
         }
