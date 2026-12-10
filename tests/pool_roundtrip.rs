@@ -190,6 +190,24 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
     assert_eq!(rig.accepted_shares, miner_acct.accepted_shares);
     assert_eq!(rig.rejected_shares, miner_acct.rejected_shares);
     assert!(!rig.online);
+    let hist = coord
+        .miner_history(&miner_addr, 3600, 12)
+        .expect("history for a valid address");
+    assert!(coord.miner_history("not-an-address", 3600, 12).is_none());
+    let rig_series = hist
+        .workers
+        .iter()
+        .find(|w| w.worker_name == "test-rig")
+        .expect("worker series");
+    assert_eq!(
+        rig_series.points.iter().map(|p| p.accepted).sum::<u64>(),
+        rig.accepted_shares
+    );
+    assert_eq!(
+        hist.miner.iter().map(|p| p.accepted).sum::<u64>(),
+        miner_acct.accepted_shares
+    );
+    assert!(hist.miner.iter().any(|p| p.hps > 0));
     let prefix_lookup = coord.lookup_miner(&miner_addr[..10]);
     assert!(!prefix_lookup.found);
 

@@ -37,6 +37,7 @@ pub fn build_router(coord: Arc<PoolCoordinator>) -> Router {
         .route("/api/v1/payouts", get(payouts_handler))
         .route("/api/v1/history", get(history_handler))
         .route("/api/v1/miner/{address}", get(miner_handler))
+        .route("/api/v1/miner/{address}/history", get(miner_history_handler))
         .with_state(coord)
 }
 
@@ -93,6 +94,26 @@ async fn blocks_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoR
 
 async fn payouts_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
     Json(coord.recent_payouts(50))
+}
+
+async fn miner_history_handler(
+    State(coord): State<Arc<PoolCoordinator>>,
+    Path(address): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> impl IntoResponse {
+    let range = q
+        .range
+        .as_deref()
+        .and_then(parse_history_range)
+        .unwrap_or(HISTORY_DEFAULT_RANGE_SECS);
+    let points = q
+        .points
+        .unwrap_or(HISTORY_DEFAULT_POINTS)
+        .clamp(2, HISTORY_MAX_POINTS);
+    match coord.miner_history(address.trim(), range, points) {
+        Some(h) => Json(h).into_response(),
+        None => (StatusCode::BAD_REQUEST, "invalid address").into_response(),
+    }
 }
 
 async fn miner_handler(

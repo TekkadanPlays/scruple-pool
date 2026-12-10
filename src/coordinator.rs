@@ -24,8 +24,9 @@ use tokio::sync::{broadcast, Semaphore};
 
 use crate::config::PoolConfig;
 use crate::ledger::{
-    downsample_history, history_bucket, BlockStatus, HistorySample, MinerAccount, PayoutRecord,
-    PoolBlockRecord, PoolLedger,
+    aggregate_rates, downsample_history, history_bucket, sum_buckets, BlockStatus, HistorySample,
+    MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger, RatePoint, WorkBucket,
+    HISTORY_STEP_SECS, WORKER_WORK_RETENTION_SECS,
 };
 
 #[derive(Debug, Clone)]
@@ -176,6 +177,20 @@ pub struct PoolStatsResponse {
     pub high_scores: Vec<HighScoreDto>,
     #[serde(default)]
     pub hashrate_history: Vec<HashratePointDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHistoryDto {
+    pub worker_name: String,
+    pub points: Vec<RatePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MinerHistoryResponse {
+    pub address: String,
+    pub window_secs: u64,
+    pub miner: Vec<RatePoint>,
+    pub workers: Vec<WorkerHistoryDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,6 +523,9 @@ impl PoolCoordinator {
         let params = NetworkParams::for_network(config.network);
         let ledger = PoolLedger::open(&config.data_dir.join("pool.redb"))
             .map_err(|e| format!("open pool ledger: {e}"))?;
+        let _ = ledger.prune_worker_work(
+            now_unix_secs().saturating_sub(WORKER_WORK_RETENTION_SECS),
+        );
         let migrated = ledger
             .migrate_legacy_addresses(config.network)
             .map_err(|e| format!("migrate legacy addresses: {e}"))?;
@@ -1338,6 +1356,34 @@ impl PoolCoordinator {
             }
         }
         Ok(used)
+    }
+
+    pub fn miner_history(
+        &self,
+        address: &str,
+        range_secs: u64,
+        max_points: usize,
+    ) -> Option<MinerHistoryResponse> {
+        let canon = canonicalize_pool_address(address, self.config.network).ok()?;
+        let now = now_unix_secs();
+        let start = now.saturating_sub(range_secs);
+        let window = (range_secs / max_points.max(1) as u64).max(HISTORY_STEP_SECS);
+        let per_worker = self.ledger.worker_work_since(&canon, start).unwrap_or_default();
+        let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
+        let miner = aggregate_rates(&sum_buckets(&all), start, now, window);
+        let workers = per_worker
+            .iter()
+            .map(|(name, buckets)| WorkerHistoryDto {
+                worker_name: name.clone(),
+                points: aggregate_rates(buckets, start, now, window),
+            })
+            .collect();
+        Some(MinerHistoryResponse {
+            address: canon,
+            window_secs: window,
+            miner,
+            workers,
+        })
     }
 
     pub fn history(&self, range_secs: u64, max_points: usize) -> Vec<HistorySample> {

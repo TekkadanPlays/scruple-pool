@@ -20,6 +20,8 @@ const META_NEXT_SHARE_SEQ: &str = "next_share_seq";
 const META_NEXT_PAYOUT_SEQ: &str = "next_payout_seq";
 const HISTORY_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("hashrate_history");
 const WORKER_STATS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("worker_stats");
+const WORKER_WORK_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("worker_work");
+pub const WORKER_WORK_RETENTION_SECS: u64 = 400 * 86_400;
 pub const HISTORY_STEP_SECS: u64 = 300;
 
 #[derive(Debug, Error)]
@@ -199,6 +201,93 @@ fn update_worker_stats(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkBucket {
+    pub work: u64,
+    pub accepted: u32,
+    pub rejected: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RatePoint {
+    pub timestamp: u64,
+    pub hps: u64,
+    pub accepted: u64,
+    pub rejected: u64,
+}
+
+fn work_key(address: &str, worker: &str, bucket: u64) -> String {
+    format!("{address}\u{1f}{}\u{1f}{bucket:012}", worker.trim())
+}
+
+fn update_work_bucket(
+    table: &mut redb::Table<&str, &[u8]>,
+    address: &str,
+    worker: &str,
+    timestamp: u64,
+    apply: impl FnOnce(&mut WorkBucket),
+) -> Result<(), LedgerError> {
+    let key = work_key(address, worker, history_bucket(timestamp));
+    let mut bucket: WorkBucket = match table.get(key.as_str())? {
+        Some(v) => serde_json::from_slice(v.value())?,
+        None => WorkBucket::default(),
+    };
+    apply(&mut bucket);
+    let bytes = serde_json::to_vec(&bucket)?;
+    table.insert(key.as_str(), bytes.as_slice())?;
+    Ok(())
+}
+
+pub fn aggregate_rates(
+    buckets: &[(u64, WorkBucket)],
+    start: u64,
+    now: u64,
+    window_secs: u64,
+) -> Vec<RatePoint> {
+    let window = window_secs.max(HISTORY_STEP_SECS);
+    let first = start - start % window;
+    let last = now - now % window;
+    let count = ((last - first) / window + 1) as usize;
+    let mut sums = vec![WorkBucket::default(); count];
+    for (bucket_ts, b) in buckets {
+        if *bucket_ts < first || *bucket_ts > now {
+            continue;
+        }
+        let i = ((*bucket_ts - first) / window) as usize;
+        if let Some(slot) = sums.get_mut(i) {
+            slot.work = slot.work.saturating_add(b.work);
+            slot.accepted = slot.accepted.saturating_add(b.accepted);
+            slot.rejected = slot.rejected.saturating_add(b.rejected);
+        }
+    }
+    sums.into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let window_start = first + i as u64 * window;
+            let elapsed = now.saturating_sub(window_start).min(window).max(HISTORY_STEP_SECS);
+            RatePoint {
+                timestamp: window_start,
+                hps: s.work / elapsed,
+                accepted: u64::from(s.accepted),
+                rejected: u64::from(s.rejected),
+            }
+        })
+        .collect()
+}
+
+pub fn sum_buckets(series: &[Vec<(u64, WorkBucket)>]) -> Vec<(u64, WorkBucket)> {
+    let mut merged: BTreeMap<u64, WorkBucket> = BTreeMap::new();
+    for s in series {
+        for (ts, b) in s {
+            let slot = merged.entry(*ts).or_default();
+            slot.work = slot.work.saturating_add(b.work);
+            slot.accepted = slot.accepted.saturating_add(b.accepted);
+            slot.rejected = slot.rejected.saturating_add(b.rejected);
+        }
+    }
+    merged.into_iter().collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HistorySample {
     pub timestamp: u64,
@@ -264,6 +353,7 @@ impl PoolLedger {
             let _ = tx.open_table(PENDING_PAYOUTS_TABLE)?;
             let _ = tx.open_table(HISTORY_TABLE)?;
             let _ = tx.open_table(WORKER_STATS_TABLE)?;
+            let _ = tx.open_table(WORKER_WORK_TABLE)?;
             let _ = tx.open_table(MINERS_TABLE)?;
             let _ = tx.open_table(PAYOUTS_TABLE)?;
             let _ = tx.open_table(META_TABLE)?;
@@ -345,6 +435,11 @@ impl PoolLedger {
                 s.accepted_shares = s.accepted_shares.saturating_add(1);
                 s.accepted_work = s.accepted_work.saturating_add(difficulty.max(1));
             })?;
+            let mut work_table = tx.open_table(WORKER_WORK_TABLE)?;
+            update_work_bucket(&mut work_table, address, worker, timestamp, |b| {
+                b.work = b.work.saturating_add(difficulty.max(1));
+                b.accepted = b.accepted.saturating_add(1);
+            })?;
             if roll_diff > miner.best_difficulty || (miner.best_difficulty == 0 && roll_diff > 0) {
                 miner.best_difficulty = roll_diff;
                 miner.best_difficulty_agent = clean_agent;
@@ -376,6 +471,10 @@ impl PoolLedger {
             let mut worker_stats = tx.open_table(WORKER_STATS_TABLE)?;
             update_worker_stats(&mut worker_stats, address, worker, timestamp, |s| {
                 s.rejected_shares = s.rejected_shares.saturating_add(1);
+            })?;
+            let mut work_table = tx.open_table(WORKER_WORK_TABLE)?;
+            update_work_bucket(&mut work_table, address, worker, timestamp, |b| {
+                b.rejected = b.rejected.saturating_add(1);
             })?;
             let mut miners = tx.open_table(MINERS_TABLE)?;
             miner = match miners.get(address)? {
@@ -525,6 +624,64 @@ impl PoolLedger {
         let weights = pplns_weights_from(&table, pplns_max_shares, pplns_window_work)?;
         let total: u128 = weights.values().copied().sum();
         Ok((weights.get(address).copied().unwrap_or(0), total))
+    }
+
+    pub fn worker_work_since(
+        &self,
+        address: &str,
+        since_ts: u64,
+    ) -> Result<BTreeMap<String, Vec<(u64, WorkBucket)>>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(WORKER_WORK_TABLE)?;
+        let prefix = format!("{address}\u{1f}");
+        let since_bucket = history_bucket(since_ts);
+        let mut out: BTreeMap<String, Vec<(u64, WorkBucket)>> = BTreeMap::new();
+        for item in table.range(prefix.as_str()..)? {
+            let (k, v) = item?;
+            let Some(rest) = k.value().strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            let Some((name, bucket_str)) = rest.rsplit_once('\u{1f}') else {
+                continue;
+            };
+            let Ok(bucket) = bucket_str.parse::<u64>() else {
+                continue;
+            };
+            if bucket < since_bucket {
+                continue;
+            }
+            out.entry(name.to_owned())
+                .or_default()
+                .push((bucket, serde_json::from_slice(v.value())?));
+        }
+        Ok(out)
+    }
+
+    pub fn prune_worker_work(&self, before_ts: u64) -> Result<usize, LedgerError> {
+        let cutoff = history_bucket(before_ts);
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let removed;
+        {
+            let mut table = tx.open_table(WORKER_WORK_TABLE)?;
+            let mut stale: Vec<String> = Vec::new();
+            for item in table.iter()? {
+                let (k, _) = item?;
+                let bucket = k
+                    .value()
+                    .rsplit_once('\u{1f}')
+                    .and_then(|(_, b)| b.parse::<u64>().ok());
+                if bucket.is_some_and(|b| b < cutoff) {
+                    stale.push(k.value().to_owned());
+                }
+            }
+            removed = stale.len();
+            for key in stale {
+                table.remove(key.as_str())?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn worker_stats_for(&self, address: &str) -> Result<BTreeMap<String, WorkerStats>, LedgerError> {
@@ -994,6 +1151,82 @@ mod tests {
 
     fn pending(l: &PoolLedger, addr: &str) -> u64 {
         l.get_miner(addr).unwrap().map(|m| m.pending_grains).unwrap_or(0)
+    }
+
+    #[test]
+    fn aggregate_rates_turns_work_into_hashrate_per_window() {
+        let b = |work, accepted| WorkBucket { work, accepted, rejected: 0 };
+        let buckets = vec![(0, b(3000, 3)), (300, b(6000, 6)), (900, b(3000, 1))];
+        let points = aggregate_rates(&buckets, 0, 1199, 600);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].timestamp, 0);
+        assert_eq!(points[0].hps, 9000 / 600);
+        assert_eq!(points[0].accepted, 9);
+        assert_eq!(points[1].timestamp, 600);
+        assert_eq!(points[1].hps, 3000 / 599);
+    }
+
+    #[test]
+    fn aggregate_rates_fills_idle_windows_with_zero() {
+        let buckets = vec![(0, WorkBucket { work: 600, accepted: 1, rejected: 0 })];
+        let points = aggregate_rates(&buckets, 0, 1799, 300);
+        assert_eq!(points.len(), 6);
+        assert_eq!(points[0].hps, 2);
+        assert!(points[1..].iter().all(|p| p.hps == 0 && p.accepted == 0));
+    }
+
+    #[test]
+    fn aggregate_rates_ignores_buckets_outside_the_range() {
+        let b = WorkBucket { work: 3000, accepted: 1, rejected: 0 };
+        let points = aggregate_rates(&[(0, b), (10_000, b)], 3000, 3599, 300);
+        assert!(points.iter().all(|p| p.hps == 0));
+    }
+
+    #[test]
+    fn worker_work_is_bucketed_per_worker_and_survives_reopen() {
+        let (l, dir) = open_ledger("workerwork");
+        l.record_accepted_share("addr", "a", "x", 100, 100, 1, 1000, 1000).unwrap();
+        l.record_accepted_share("addr", "a", "x", 200, 200, 1, 1100, 1000).unwrap();
+        l.record_accepted_share("addr", "a", "x", 50, 50, 1, 1000 + HISTORY_STEP_SECS, 1000).unwrap();
+        l.record_accepted_share("addr", "b", "x", 70, 70, 1, 1000, 1000).unwrap();
+        l.record_rejected_share("addr", "a", 1050).unwrap();
+        l.record_accepted_share("other", "a", "x", 999, 999, 1, 1000, 1000).unwrap();
+        drop(l);
+        let l = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        let work = l.worker_work_since("addr", 0).unwrap();
+        assert_eq!(work.len(), 2);
+        let a = &work["a"];
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0], (history_bucket(1000), WorkBucket { work: 300, accepted: 2, rejected: 1 }));
+        assert_eq!(a[1].1, WorkBucket { work: 50, accepted: 1, rejected: 0 });
+        assert_eq!(work["b"][0].1.work, 70);
+        assert_eq!(l.worker_work_since("addr", history_bucket(1000) + HISTORY_STEP_SECS).unwrap()["a"].len(), 1);
+        assert!(l.worker_work_since("nobody", 0).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn miner_series_is_the_sum_of_its_workers() {
+        let a = vec![(0, WorkBucket { work: 100, accepted: 1, rejected: 0 }), (300, WorkBucket { work: 50, accepted: 1, rejected: 1 })];
+        let b = vec![(0, WorkBucket { work: 20, accepted: 2, rejected: 0 }), (600, WorkBucket { work: 5, accepted: 1, rejected: 0 })];
+        let merged = sum_buckets(&[a, b]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], (0, WorkBucket { work: 120, accepted: 3, rejected: 0 }));
+        assert_eq!(merged[1].1.rejected, 1);
+        assert_eq!(merged[2], (600, WorkBucket { work: 5, accepted: 1, rejected: 0 }));
+    }
+
+    #[test]
+    fn prune_removes_only_old_worker_work() {
+        let (l, dir) = open_ledger("prunework");
+        l.record_accepted_share("addr", "a", "x", 10, 10, 1, 1000, 1000).unwrap();
+        l.record_accepted_share("addr", "a", "x", 10, 10, 1, 100_000, 1000).unwrap();
+        assert_eq!(l.prune_worker_work(50_000).unwrap(), 1);
+        let work = l.worker_work_since("addr", 0).unwrap();
+        assert_eq!(work["a"].len(), 1);
+        assert_eq!(work["a"][0].0, history_bucket(100_000));
+        assert_eq!(l.worker_stats_for("addr").unwrap()["a"].accepted_shares, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
