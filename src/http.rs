@@ -1,10 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -16,6 +16,16 @@ use crate::coordinator::{
 };
 
 const MAX_WS_MSG_BYTES: usize = 16 * 1024;
+
+pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+    if !peer.is_loopback() {
+        return peer;
+    }
+    forwarded_for
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
 
 pub fn build_router(coord: Arc<PoolCoordinator>) -> Router {
     Router::new()
@@ -55,9 +65,11 @@ async fn miner_handler(
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(coord): State<Arc<PoolCoordinator>>,
 ) -> impl IntoResponse {
-    let ip = addr.ip().to_string();
+    let forwarded = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let ip = client_ip(addr.ip(), forwarded).to_string();
     if !coord.try_acquire_ip_slot(&ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -291,5 +303,40 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn forwarded_for_from_loopback_proxy_is_used() {
+        assert_eq!(client_ip(ip("127.0.0.1"), Some("203.0.113.9")), ip("203.0.113.9"));
+        assert_eq!(client_ip(ip("::1"), Some("2001:db8::7")), ip("2001:db8::7"));
+    }
+
+    #[test]
+    fn client_supplied_forwarded_entries_cannot_spoof_the_address() {
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), Some("1.2.3.4, 5.6.7.8, 203.0.113.9")),
+            ip("203.0.113.9")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_is_ignored_when_peer_is_not_loopback() {
+        assert_eq!(client_ip(ip("198.51.100.4"), Some("203.0.113.9")), ip("198.51.100.4"));
+    }
+
+    #[test]
+    fn missing_or_garbage_header_falls_back_to_the_peer() {
+        assert_eq!(client_ip(ip("127.0.0.1"), None), ip("127.0.0.1"));
+        assert_eq!(client_ip(ip("127.0.0.1"), Some("not-an-ip")), ip("127.0.0.1"));
+        assert_eq!(client_ip(ip("127.0.0.1"), Some("")), ip("127.0.0.1"));
     }
 }
