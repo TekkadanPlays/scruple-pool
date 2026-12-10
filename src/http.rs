@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -35,6 +35,7 @@ pub fn build_router(coord: Arc<PoolCoordinator>) -> Router {
         .route("/api/v1/stats", get(stats_handler))
         .route("/api/v1/blocks", get(blocks_handler))
         .route("/api/v1/payouts", get(payouts_handler))
+        .route("/api/v1/history", get(history_handler))
         .route("/api/v1/miner/{address}", get(miner_handler))
         .with_state(coord)
 }
@@ -45,6 +46,45 @@ async fn healthz() -> impl IntoResponse {
 
 async fn stats_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
     Json(coord.stats_snapshot())
+}
+
+const HISTORY_MAX_RANGE_SECS: u64 = 365 * 24 * 3600;
+const HISTORY_DEFAULT_RANGE_SECS: u64 = 24 * 3600;
+const HISTORY_DEFAULT_POINTS: usize = 288;
+const HISTORY_MAX_POINTS: usize = 2000;
+
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    range: Option<String>,
+    points: Option<usize>,
+}
+
+pub fn parse_history_range(raw: &str) -> Option<u64> {
+    let (num, unit) = raw.split_at(raw.len().checked_sub(1)?);
+    let n: u64 = num.parse().ok()?;
+    let secs = match unit {
+        "h" => n.checked_mul(3600)?,
+        "d" => n.checked_mul(86_400)?,
+        "w" => n.checked_mul(7 * 86_400)?,
+        _ => return None,
+    };
+    (secs > 0).then_some(secs.min(HISTORY_MAX_RANGE_SECS))
+}
+
+async fn history_handler(
+    State(coord): State<Arc<PoolCoordinator>>,
+    Query(q): Query<HistoryQuery>,
+) -> impl IntoResponse {
+    let range = q
+        .range
+        .as_deref()
+        .and_then(parse_history_range)
+        .unwrap_or(HISTORY_DEFAULT_RANGE_SECS);
+    let points = q
+        .points
+        .unwrap_or(HISTORY_DEFAULT_POINTS)
+        .clamp(2, HISTORY_MAX_POINTS);
+    Json(coord.history(range, points))
 }
 
 async fn blocks_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
@@ -312,6 +352,18 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn history_range_parses_units_and_caps() {
+        assert_eq!(parse_history_range("24h"), Some(86_400));
+        assert_eq!(parse_history_range("7d"), Some(604_800));
+        assert_eq!(parse_history_range("2w"), Some(1_209_600));
+        assert_eq!(parse_history_range("9999d"), Some(HISTORY_MAX_RANGE_SECS));
+        assert_eq!(parse_history_range("0d"), None);
+        assert_eq!(parse_history_range("d"), None);
+        assert_eq!(parse_history_range(""), None);
+        assert_eq!(parse_history_range("5x"), None);
     }
 
     #[test]

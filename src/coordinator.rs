@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Semaphore};
 
 use crate::config::PoolConfig;
-use crate::ledger::{BlockStatus, MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger};
+use crate::ledger::{
+    downsample_history, history_bucket, BlockStatus, HistorySample, MinerAccount, PayoutRecord,
+    PoolBlockRecord, PoolLedger,
+};
 
 #[derive(Debug, Clone)]
 pub struct BlockTemplateJob {
@@ -261,10 +264,23 @@ struct CoordinatorInner {
     recent_shares: VecDeque<(u64, u64)>, // (timestamp_secs, difficulty)
     hashrate_history: VecDeque<HashratePointDto>,
     last_history_sample_secs: u64,
+    last_persisted_bucket: u64,
     network: NetworkPulseState,
 }
 
 impl CoordinatorInner {
+    fn history_sample(&self, now_secs: u64) -> HistorySample {
+        let (hps_10m, _) = self.compute_hashrates(now_secs);
+        let miners: HashSet<&str> = self.workers.values().map(|w| w.address.as_str()).collect();
+        HistorySample {
+            timestamp: now_secs,
+            pool_hps: hps_10m,
+            network_hps: self.network.network_hashrate_hps,
+            workers: self.workers.len() as u32,
+            miners: miners.len() as u32,
+        }
+    }
+
     fn compute_hashrates(&self, now_secs: u64) -> (u64, u64) {
         let cutoff_10m = now_secs.saturating_sub(600);
         let cutoff_1h = now_secs.saturating_sub(3600);
@@ -531,6 +547,7 @@ impl PoolCoordinator {
                 recent_shares: VecDeque::with_capacity(2048),
                 hashrate_history: VecDeque::with_capacity(256),
                 last_history_sample_secs: 0,
+                last_persisted_bucket: 0,
                 network: NetworkPulseState::default(),
             }),
             verify_sem: Arc::new(Semaphore::new(4)),
@@ -721,7 +738,7 @@ impl PoolCoordinator {
         let info: ChainInfo =
             serde_json::from_value(info_val).map_err(|e| format!("bad ChainInfo: {e}"))?;
 
-        let (prev_changed, stale_age, need_headers, need_mempool) = {
+        let (prev_changed, stale_age, need_headers, need_mempool, due_sample) = {
             let mut guard = self.inner.lock().unwrap();
             let reward_gr = if info.block_reward > 0 {
                 info.block_reward
@@ -737,6 +754,14 @@ impl PoolCoordinator {
                 guard.network.mempool_median_fee_per_byte = 0.0;
             }
             guard.record_history_sample_if_due(now_unix_secs());
+            let now = now_unix_secs();
+            let bucket = history_bucket(now);
+            let due_sample = (bucket != guard.last_persisted_bucket
+                && guard.network.network_hashrate_hps > 0)
+                .then(|| guard.history_sample(now));
+            if due_sample.is_some() {
+                guard.last_persisted_bucket = bucket;
+            }
 
             let (pc, sa) = match &guard.current_job {
                 None => (true, true),
@@ -755,8 +780,14 @@ impl PoolCoordinator {
                         .network
                         .last_mempool_poll
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
-            (pc, sa, need_hdr, need_mp)
+            (pc, sa, need_hdr, need_mp, due_sample)
         };
+
+        if let Some(sample) = due_sample {
+            if let Err(e) = self.ledger.record_history_sample(sample) {
+                eprintln!("[pool] failed to persist hashrate history: {e}");
+            }
+        }
 
         if need_headers {
             if let Ok(hdr_val) = self
@@ -1295,6 +1326,12 @@ impl PoolCoordinator {
             }
         }
         Ok(used)
+    }
+
+    pub fn history(&self, range_secs: u64, max_points: usize) -> Vec<HistorySample> {
+        let since = now_unix_secs().saturating_sub(range_secs);
+        let samples = self.ledger.list_history(since).unwrap_or_default();
+        downsample_history(&samples, max_points)
     }
 
     pub fn stats_snapshot(&self) -> PoolStatsResponse {

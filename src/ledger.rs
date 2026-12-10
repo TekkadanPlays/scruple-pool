@@ -18,6 +18,8 @@ const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
 const META_NEXT_SHARE_SEQ: &str = "next_share_seq";
 const META_NEXT_PAYOUT_SEQ: &str = "next_payout_seq";
+const HISTORY_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("hashrate_history");
+pub const HISTORY_STEP_SECS: u64 = 300;
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -165,6 +167,40 @@ fn pplns_weights_from<T: ReadableTable<u64, &'static [u8]>>(
     Ok(weights)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HistorySample {
+    pub timestamp: u64,
+    pub pool_hps: u64,
+    pub network_hps: u64,
+    pub workers: u32,
+    pub miners: u32,
+}
+
+pub fn history_bucket(timestamp: u64) -> u64 {
+    timestamp - timestamp % HISTORY_STEP_SECS
+}
+
+pub fn downsample_history(samples: &[HistorySample], max_points: usize) -> Vec<HistorySample> {
+    if max_points == 0 || samples.len() <= max_points {
+        return samples.to_vec();
+    }
+    let chunk = samples.len().div_ceil(max_points);
+    samples
+        .chunks(chunk)
+        .map(|group| {
+            let n = group.len() as u64;
+            let sum = |f: fn(&HistorySample) -> u64| group.iter().map(f).sum::<u64>() / n;
+            HistorySample {
+                timestamp: group[group.len() / 2].timestamp,
+                pool_hps: sum(|s| s.pool_hps),
+                network_hps: sum(|s| s.network_hps),
+                workers: group.iter().map(|s| s.workers).max().unwrap_or(0),
+                miners: group.iter().map(|s| s.miners).max().unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
 /// Crash-safe ACID `redb` accounting ledger for shares, found blocks, balances, and batch payouts.
 #[derive(Clone)]
 pub struct PoolLedger {
@@ -194,6 +230,7 @@ impl PoolLedger {
                 legacy.remove(height)?;
             }
             let _ = tx.open_table(PENDING_PAYOUTS_TABLE)?;
+            let _ = tx.open_table(HISTORY_TABLE)?;
             let _ = tx.open_table(MINERS_TABLE)?;
             let _ = tx.open_table(PAYOUTS_TABLE)?;
             let _ = tx.open_table(META_TABLE)?;
@@ -445,6 +482,38 @@ impl PoolLedger {
         let weights = pplns_weights_from(&table, pplns_max_shares, pplns_window_work)?;
         let total: u128 = weights.values().copied().sum();
         Ok((weights.get(address).copied().unwrap_or(0), total))
+    }
+
+    pub fn record_history_sample(&self, sample: HistorySample) -> Result<bool, LedgerError> {
+        let bucket = history_bucket(sample.timestamp);
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let inserted;
+        {
+            let mut table = tx.open_table(HISTORY_TABLE)?;
+            inserted = table.get(bucket)?.is_none();
+            if inserted {
+                let stored = HistorySample {
+                    timestamp: bucket,
+                    ..sample
+                };
+                let bytes = serde_json::to_vec(&stored)?;
+                table.insert(bucket, bytes.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_history(&self, since_ts: u64) -> Result<Vec<HistorySample>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(HISTORY_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.range(since_ts..)? {
+            let (_, val) = item?;
+            out.push(serde_json::from_slice(val.value())?);
+        }
+        Ok(out)
     }
 
     pub fn work_since_timestamp(&self, since_ts: u64) -> Result<(u64, u64), LedgerError> {
@@ -867,6 +936,48 @@ mod tests {
 
     fn pending(l: &PoolLedger, addr: &str) -> u64 {
         l.get_miner(addr).unwrap().map(|m| m.pending_grains).unwrap_or(0)
+    }
+
+    #[test]
+    fn history_keeps_one_sample_per_bucket_and_survives_reopen() {
+        let (l, dir) = open_ledger("history");
+        let s = |t: u64, hps: u64| HistorySample {
+            timestamp: t,
+            pool_hps: hps,
+            network_hps: 1000,
+            workers: 2,
+            miners: 1,
+        };
+        assert!(l.record_history_sample(s(1_000_100, 10)).unwrap());
+        assert!(!l.record_history_sample(s(1_000_150, 99)).unwrap());
+        assert!(l.record_history_sample(s(1_000_100 + HISTORY_STEP_SECS, 20)).unwrap());
+        drop(l);
+        let l = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        let all = l.list_history(0).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].pool_hps, 10);
+        assert_eq!(all[0].timestamp, history_bucket(1_000_100));
+        assert_eq!(l.list_history(all[1].timestamp).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downsample_averages_rates_and_keeps_peak_counts() {
+        let samples: Vec<HistorySample> = (0..10)
+            .map(|i| HistorySample {
+                timestamp: i * 300,
+                pool_hps: if i % 2 == 0 { 100 } else { 300 },
+                network_hps: 5000,
+                workers: i as u32,
+                miners: 1,
+            })
+            .collect();
+        assert_eq!(downsample_history(&samples, 20).len(), 10);
+        let small = downsample_history(&samples, 5);
+        assert_eq!(small.len(), 5);
+        assert!(small.iter().all(|p| p.pool_hps == 200));
+        assert_eq!(small[4].workers, 9);
+        assert!(small.windows(2).all(|w| w[0].timestamp < w[1].timestamp));
     }
 
     #[test]
