@@ -125,12 +125,12 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         run_pool_miner(&mcfg, stop_m)
     });
 
-    let mut saw_client_agent = false;
+    let mut saw_leaderboard_hashrate = false;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let stats = coord.stats_snapshot();
-        if !stats.client_agents.is_empty() {
-            saw_client_agent = true;
+        if !stats.leaderboard.by_hashrate.is_empty() {
+            saw_leaderboard_hashrate = true;
         }
         if stats.blocks_found >= 3 {
             break;
@@ -142,7 +142,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(saw_client_agent, "expected active client_agents summary while mining");
+    assert!(saw_leaderboard_hashrate, "expected a hashrate leaderboard entry while mining");
 
     stop.store(true, Ordering::SeqCst);
     let mine_stats = miner_thread.join().unwrap().unwrap();
@@ -172,7 +172,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         snap.top_miners.is_empty() && snap.active_worker_list.is_empty(),
         "public stats should redact miner addresses/worker names by default"
     );
-    assert!(!snap.high_scores.is_empty());
+    assert!(!snap.leaderboard.by_best_share.is_empty());
     assert!(snap.network_difficulty_hashes > 0.0);
 
     let pub_blocks = coord.recent_blocks(10);

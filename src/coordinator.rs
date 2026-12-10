@@ -87,19 +87,19 @@ pub struct WorkerSummaryDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientAgentSummaryDto {
-    pub agent: String,
-    pub workers: usize,
+pub struct LeaderboardEntryDto {
+    pub rank: usize,
+    pub miner: String,
+    pub blocks_found: u64,
     pub hashrate_hps: u64,
     pub best_difficulty: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HighScoreDto {
-    pub rank: usize,
-    pub best_difficulty: u64,
-    pub agent: String,
-    pub timestamp: u64,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LeaderboardDto {
+    pub by_blocks: Vec<LeaderboardEntryDto>,
+    pub by_hashrate: Vec<LeaderboardEntryDto>,
+    pub by_best_share: Vec<LeaderboardEntryDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,9 +172,7 @@ pub struct PoolStatsResponse {
     pub top_miners: Vec<MinerAccount>,
     pub active_worker_list: Vec<WorkerSummaryDto>,
     #[serde(default)]
-    pub client_agents: Vec<ClientAgentSummaryDto>,
-    #[serde(default)]
-    pub high_scores: Vec<HighScoreDto>,
+    pub leaderboard: LeaderboardDto,
     #[serde(default)]
     pub hashrate_history: Vec<HashratePointDto>,
 }
@@ -392,6 +390,51 @@ fn u256_to_f64(v: &U256) -> f64 {
         acc = acc * 256.0 + (b as f64);
     }
     acc
+}
+
+const LEADERBOARD_SIZE: usize = 10;
+
+type LeaderRow = (String, u64, u64, u64);
+
+fn build_leaderboard(
+    miners: &[MinerAccount],
+    live_hps: &HashMap<&str, u64>,
+    expose_addresses: bool,
+    size: usize,
+) -> LeaderboardDto {
+    let rows: Vec<LeaderRow> = miners
+        .iter()
+        .map(|m| {
+            let hps = live_hps.get(m.address.as_str()).copied().unwrap_or(0);
+            let name = if expose_addresses {
+                short_addr(&m.address)
+            } else {
+                String::new()
+            };
+            (name, m.blocks_found, hps, m.best_difficulty)
+        })
+        .collect();
+    let rank = |key: fn(&LeaderRow) -> u64| -> Vec<LeaderboardEntryDto> {
+        let mut sorted: Vec<&LeaderRow> = rows.iter().filter(|r| key(r) > 0).collect();
+        sorted.sort_by(|a, b| key(b).cmp(&key(a)));
+        sorted
+            .into_iter()
+            .take(size)
+            .enumerate()
+            .map(|(i, r)| LeaderboardEntryDto {
+                rank: i + 1,
+                miner: r.0.clone(),
+                blocks_found: r.1,
+                hashrate_hps: r.2,
+                best_difficulty: r.3,
+            })
+            .collect()
+    };
+    LeaderboardDto {
+        by_blocks: rank(|r| r.1),
+        by_hashrate: rank(|r| r.2),
+        by_best_share: rank(|r| r.3),
+    }
 }
 
 fn sanitize_agent(raw: &str) -> String {
@@ -1446,30 +1489,6 @@ impl PoolCoordinator {
         let unique_miners: HashSet<&str> = workers.iter().map(|w| w.address.as_str()).collect();
         let active_workers_count = workers.len();
 
-        // Group active fleet by client agent (`scruple-gui`, `scruple-cli`, `scruple-android`, ...).
-        let mut agent_map: BTreeMap<String, ClientAgentSummaryDto> = BTreeMap::new();
-        for w in &workers {
-            let agent = sanitize_agent(&w.agent);
-            let entry = agent_map
-                .entry(agent.clone())
-                .or_insert(ClientAgentSummaryDto {
-                    agent,
-                    workers: 0,
-                    hashrate_hps: 0,
-                    best_difficulty: 0,
-                });
-            entry.workers = entry.workers.saturating_add(1);
-            entry.hashrate_hps = entry.hashrate_hps.saturating_add(w.reported_hps);
-            entry.best_difficulty = entry.best_difficulty.max(w.round_best_diff);
-        }
-        let mut client_agents: Vec<ClientAgentSummaryDto> = agent_map.into_values().collect();
-        client_agents.sort_by(|a, b| {
-            b.workers
-                .cmp(&a.workers)
-                .then_with(|| b.hashrate_hps.cmp(&a.hashrate_hps))
-                .then_with(|| a.agent.cmp(&b.agent))
-        });
-
         let active_worker_list: Vec<WorkerSummaryDto> = if self.config.expose_public_miners {
             workers
                 .iter()
@@ -1502,26 +1521,17 @@ impl PoolCoordinator {
                 .then_with(|| b.accepted_shares.cmp(&a.accepted_shares))
         });
 
-        let high_scores: Vec<HighScoreDto> = miners
-            .iter()
-            .filter(|m| m.best_difficulty > 0)
-            .take(20)
-            .enumerate()
-            .map(|(idx, m)| HighScoreDto {
-                rank: idx + 1,
-                best_difficulty: m.best_difficulty,
-                agent: if m.best_difficulty_agent.trim().is_empty() {
-                    "scruple".to_owned()
-                } else {
-                    m.best_difficulty_agent.clone()
-                },
-                timestamp: if m.best_difficulty_at > 0 {
-                    m.best_difficulty_at
-                } else {
-                    m.last_seen
-                },
-            })
-            .collect();
+        let mut live_hps: HashMap<&str, u64> = HashMap::new();
+        for w in &workers {
+            let e = live_hps.entry(w.address.as_str()).or_insert(0);
+            *e = e.saturating_add(w.reported_hps);
+        }
+        let leaderboard = build_leaderboard(
+            &miners,
+            &live_hps,
+            self.config.expose_public_miners,
+            LEADERBOARD_SIZE,
+        );
 
         let top_miners = if self.config.expose_public_miners {
             let mut pub_miners = miners;
@@ -1608,8 +1618,7 @@ impl PoolCoordinator {
             total_paid_grains,
             top_miners,
             active_worker_list,
-            client_agents,
-            high_scores,
+            leaderboard,
             hashrate_history: history,
         }
     }
@@ -1764,6 +1773,29 @@ impl PoolCoordinator {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn leaderboard_ranks_each_category_independently_and_hides_names_by_default() {
+        let acct = |a: &str, blocks: u64, best: u64| MinerAccount {
+            address: a.to_owned(),
+            blocks_found: blocks,
+            best_difficulty: best,
+            ..MinerAccount::default()
+        };
+        let miners = vec![acct("a", 5, 10), acct("b", 1, 900), acct("c", 0, 0)];
+        let mut live = HashMap::new();
+        live.insert("c", 777u64);
+        live.insert("a", 5u64);
+        let hidden = build_leaderboard(&miners, &live, false, 10);
+        assert_eq!(hidden.by_blocks.len(), 2);
+        assert_eq!(hidden.by_blocks[0].blocks_found, 5);
+        assert_eq!(hidden.by_hashrate[0].hashrate_hps, 777);
+        assert_eq!(hidden.by_best_share[0].best_difficulty, 900);
+        assert!(hidden.by_best_share.iter().all(|e| e.miner.is_empty()));
+        let shown = build_leaderboard(&miners, &live, true, 1);
+        assert_eq!(shown.by_best_share.len(), 1);
+        assert_eq!(shown.by_best_share[0].miner, "b");
+    }
 
     #[test]
     fn canonicalize_and_lookup_miner_resolves_legacy_and_bech32m_equally() {
