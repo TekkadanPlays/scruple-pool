@@ -282,15 +282,18 @@ pub fn aggregate_rates(
     }
     sums.into_iter()
         .enumerate()
-        .map(|(i, s)| {
+        .filter_map(|(i, s)| {
             let window_start = first + i as u64 * window;
-            let elapsed = now.saturating_sub(window_start).min(window).max(HISTORY_STEP_SECS);
-            RatePoint {
+            let elapsed = now.saturating_sub(window_start).min(window);
+            if elapsed < window.min(HISTORY_STEP_SECS) {
+                return None;
+            }
+            Some(RatePoint {
                 timestamp: window_start,
                 hps: s.work / elapsed,
                 accepted: u64::from(s.accepted),
                 rejected: u64::from(s.rejected),
-            }
+            })
         })
         .collect()
 }
@@ -1209,9 +1212,20 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_rates_skips_a_window_that_has_barely_started() {
+        let b = WorkBucket { work: 9000, accepted: 3, rejected: 0 };
+        let points = aggregate_rates(&[(0, b), (300, b)], 0, 340, 300);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].timestamp, 0);
+        let later = aggregate_rates(&[(0, b), (300, b)], 0, 640, 300);
+        assert_eq!(later.len(), 2);
+        assert_eq!(later[1].hps, 9000 / 300);
+    }
+
+    #[test]
     fn aggregate_rates_fills_idle_windows_with_zero() {
         let buckets = vec![(0, WorkBucket { work: 600, accepted: 1, rejected: 0 })];
-        let points = aggregate_rates(&buckets, 0, 1799, 300);
+        let points = aggregate_rates(&buckets, 0, 1800, 300);
         assert_eq!(points.len(), 6);
         assert_eq!(points[0].hps, 2);
         assert!(points[1..].iter().all(|p| p.hps == 0 && p.accepted == 0));
