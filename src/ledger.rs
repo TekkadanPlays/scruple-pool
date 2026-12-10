@@ -238,6 +238,26 @@ fn update_work_bucket(
     Ok(())
 }
 
+pub fn series_start(
+    per_worker: &BTreeMap<String, Vec<(u64, WorkBucket)>>,
+    requested_start: u64,
+    now: u64,
+) -> u64 {
+    let earliest = per_worker
+        .values()
+        .filter_map(|series| series.iter().map(|(t, _)| *t).min())
+        .min();
+    match earliest {
+        Some(first) => first.max(requested_start).min(now),
+        None => requested_start,
+    }
+}
+
+pub fn aligned_window(span_secs: u64, max_points: usize) -> u64 {
+    let raw = (span_secs / max_points.max(1) as u64).max(HISTORY_STEP_SECS);
+    raw.div_ceil(HISTORY_STEP_SECS) * HISTORY_STEP_SECS
+}
+
 pub fn aggregate_rates(
     buckets: &[(u64, WorkBucket)],
     start: u64,
@@ -1151,6 +1171,28 @@ mod tests {
 
     fn pending(l: &PoolLedger, addr: &str) -> u64 {
         l.get_miner(addr).unwrap().map(|m| m.pending_grains).unwrap_or(0)
+    }
+
+    #[test]
+    fn series_start_skips_the_period_before_any_data() {
+        let mut per_worker = BTreeMap::new();
+        per_worker.insert("a".to_owned(), vec![(9000, WorkBucket::default()), (9300, WorkBucket::default())]);
+        per_worker.insert("b".to_owned(), vec![(8700, WorkBucket::default())]);
+        assert_eq!(series_start(&per_worker, 0, 10_000), 8700);
+        assert_eq!(series_start(&per_worker, 9100, 10_000), 9100);
+        assert_eq!(series_start(&BTreeMap::new(), 500, 10_000), 500);
+        assert_eq!(series_start(&per_worker, 0, 8000), 8000);
+    }
+
+    #[test]
+    fn aligned_window_is_a_multiple_of_the_sample_step() {
+        assert_eq!(aligned_window(86_400, 200), 600);
+        assert_eq!(aligned_window(7 * 86_400, 200), 3_300);
+        assert_eq!(aligned_window(900, 200), HISTORY_STEP_SECS);
+        assert_eq!(aligned_window(0, 0), HISTORY_STEP_SECS);
+        for span in [1, 299, 301, 5_000, 123_456, 31_536_000] {
+            assert_eq!(aligned_window(span, 200) % HISTORY_STEP_SECS, 0);
+        }
     }
 
     #[test]

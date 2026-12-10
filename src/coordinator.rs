@@ -24,9 +24,9 @@ use tokio::sync::{broadcast, Semaphore};
 
 use crate::config::PoolConfig;
 use crate::ledger::{
-    aggregate_rates, downsample_history, history_bucket, sum_buckets, BlockStatus, HistorySample,
-    MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger, RatePoint, WorkBucket,
-    HISTORY_STEP_SECS, WORKER_WORK_RETENTION_SECS,
+    aggregate_rates, aligned_window, downsample_history, history_bucket, series_start, sum_buckets,
+    BlockStatus, HistorySample, MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger, RatePoint,
+    WorkBucket, WORKER_WORK_RETENTION_SECS,
 };
 
 #[derive(Debug, Clone)]
@@ -1366,9 +1366,12 @@ impl PoolCoordinator {
     ) -> Option<MinerHistoryResponse> {
         let canon = canonicalize_pool_address(address, self.config.network).ok()?;
         let now = now_unix_secs();
-        let start = now.saturating_sub(range_secs);
-        let window = (range_secs / max_points.max(1) as u64).max(HISTORY_STEP_SECS);
-        let per_worker = self.ledger.worker_work_since(&canon, start).unwrap_or_default();
+        let per_worker = self
+            .ledger
+            .worker_work_since(&canon, now.saturating_sub(range_secs))
+            .unwrap_or_default();
+        let start = series_start(&per_worker, now.saturating_sub(range_secs), now);
+        let window = aligned_window(now.saturating_sub(start), max_points);
         let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
         let miner = aggregate_rates(&sum_buckets(&all), start, now, window);
         let workers = per_worker
