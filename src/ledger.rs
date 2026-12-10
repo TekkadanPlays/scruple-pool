@@ -4,10 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
+use scruple::types::OutPoint;
 use thiserror::Error;
 
 const SHARES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("shares");
-const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
+const LEGACY_BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
+const BLOCKS_TABLE: TableDefinition<(u64, &str), &[u8]> = TableDefinition::new("blocks_v2");
+const PENDING_PAYOUTS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("pending_payouts");
 const MINERS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("miners");
 const PAYOUTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("payouts");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -21,6 +25,8 @@ pub enum LedgerError {
     Db(String),
     #[error("serialization error: {0}")]
     Codec(#[from] serde_json::Error),
+    #[error("invalid ledger operation: {0}")]
+    Invalid(String),
 }
 
 impl From<redb::Error> for LedgerError {
@@ -90,6 +96,8 @@ pub struct PoolBlockRecord {
     pub expected_work: u64,
     #[serde(default)]
     pub effort_pct: f64,
+    #[serde(default)]
+    pub fee_bps: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -114,10 +122,47 @@ pub struct PayoutRecord {
     pub txid_hex: String,
     pub total_grains: u64,
     pub fee_paid_grains: u64,
+    #[serde(default)]
+    pub fee_charged_grains: u64,
     pub recipients: Vec<(String, u64)>,
     #[serde(default)]
     pub recipient_count: usize,
     pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPayout {
+    pub txid_hex: String,
+    pub raw_hex: String,
+    pub debits_and_payouts: Vec<(String, u64, u64)>,
+    pub spent_outpoints: Vec<OutPoint>,
+    pub fee_paid_grains: u64,
+    pub fee_charged_grains: u64,
+    pub created_at: u64,
+}
+
+fn pplns_weights_from<T: ReadableTable<u64, &'static [u8]>>(
+    shares: &T,
+    max_shares: usize,
+    window_work: u64,
+) -> Result<BTreeMap<String, u128>, LedgerError> {
+    let mut weights: BTreeMap<String, u128> = BTreeMap::new();
+    let mut remaining: u128 = if window_work == 0 {
+        u128::MAX
+    } else {
+        u128::from(window_work)
+    };
+    for item in shares.iter()?.rev().take(max_shares.max(1)) {
+        if remaining == 0 {
+            break;
+        }
+        let (_, val) = item?;
+        let rec: ShareRecord = serde_json::from_slice(val.value())?;
+        let w = u128::from(rec.difficulty.max(1)).min(remaining);
+        remaining -= w;
+        *weights.entry(rec.address).or_insert(0) += w;
+    }
+    Ok(weights)
 }
 
 /// Crash-safe ACID `redb` accounting ledger for shares, found blocks, balances, and batch payouts.
@@ -136,7 +181,19 @@ impl PoolLedger {
         let tx = db.begin_write()?;
         {
             let _ = tx.open_table(SHARES_TABLE)?;
-            let _ = tx.open_table(BLOCKS_TABLE)?;
+            let mut blocks = tx.open_table(BLOCKS_TABLE)?;
+            let mut legacy = tx.open_table(LEGACY_BLOCKS_TABLE)?;
+            let mut moved: Vec<(u64, Vec<u8>)> = Vec::new();
+            for item in legacy.iter()? {
+                let (k, v) = item?;
+                moved.push((k.value(), v.value().to_vec()));
+            }
+            for (height, bytes) in moved {
+                let rec: PoolBlockRecord = serde_json::from_slice(&bytes)?;
+                blocks.insert((height, rec.hash_hex.as_str()), bytes.as_slice())?;
+                legacy.remove(height)?;
+            }
+            let _ = tx.open_table(PENDING_PAYOUTS_TABLE)?;
             let _ = tx.open_table(MINERS_TABLE)?;
             let _ = tx.open_table(PAYOUTS_TABLE)?;
             let _ = tx.open_table(META_TABLE)?;
@@ -257,7 +314,8 @@ impl PoolLedger {
         Ok(miner)
     }
 
-    /// Snapshot recent PPLNS share weights and persist an immature pool block record.
+    /// Snapshot the PPLNS window (by work, bounded by share count) and persist an immature pool
+    /// block record keyed by height and hash. Recording the same block twice is a no-op.
     #[allow(clippy::too_many_arguments)]
     pub fn record_found_block(
         &self,
@@ -267,24 +325,27 @@ impl PoolLedger {
         finder_address: &str,
         finder_worker: &str,
         timestamp: u64,
-        pplns_window: usize,
+        pplns_max_shares: usize,
+        pplns_window_work: u64,
         round_work: u64,
         expected_work: u64,
+        fee_bps: u16,
     ) -> Result<PoolBlockRecord, LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
         let rec;
         {
+            let mut blocks = tx.open_table(BLOCKS_TABLE)?;
+            let existing: Option<PoolBlockRecord> = blocks
+                .get((height, hash_hex))?
+                .map(|raw| serde_json::from_slice(raw.value()))
+                .transpose()?;
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
+
             let shares = tx.open_table(SHARES_TABLE)?;
-            let mut all_recent: Vec<ShareRecord> = Vec::new();
-            for item in shares.iter()?.rev().take(pplns_window.max(1)) {
-                let (_, val) = item?;
-                all_recent.push(serde_json::from_slice(val.value())?);
-            }
-            let mut weights: BTreeMap<String, u128> = BTreeMap::new();
-            for s in all_recent {
-                *weights.entry(s.address).or_insert(0) += u128::from(s.difficulty.max(1));
-            }
+            let mut weights = pplns_weights_from(&shares, pplns_max_shares, pplns_window_work)?;
             if weights.is_empty() {
                 weights.insert(finder_address.to_owned(), 1);
             }
@@ -295,7 +356,6 @@ impl PoolLedger {
                 0.0
             };
 
-            let mut blocks = tx.open_table(BLOCKS_TABLE)?;
             rec = PoolBlockRecord {
                 height,
                 hash_hex: hash_hex.to_owned(),
@@ -310,9 +370,10 @@ impl PoolLedger {
                 round_work,
                 expected_work,
                 effort_pct,
+                fee_bps: Some(fee_bps),
             };
             let bbytes = serde_json::to_vec(&rec)?;
-            blocks.insert(height, bbytes.as_slice())?;
+            blocks.insert((height, hash_hex), bbytes.as_slice())?;
 
             let mut miners = tx.open_table(MINERS_TABLE)?;
             let mut miner = match miners.get(finder_address)? {
@@ -376,22 +437,14 @@ impl PoolLedger {
     pub fn current_pplns_share_for_address(
         &self,
         address: &str,
-        pplns_window: usize,
+        pplns_max_shares: usize,
+        pplns_window_work: u64,
     ) -> Result<(u128, u128), LedgerError> {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(SHARES_TABLE)?;
-        let mut miner_weight: u128 = 0;
-        let mut total_weight: u128 = 0;
-        for item in table.iter()?.rev().take(pplns_window.max(1)) {
-            let (_, val) = item?;
-            let rec: ShareRecord = serde_json::from_slice(val.value())?;
-            let w = u128::from(rec.difficulty.max(1));
-            total_weight = total_weight.saturating_add(w);
-            if rec.address == address {
-                miner_weight = miner_weight.saturating_add(w);
-            }
-        }
-        Ok((miner_weight, total_weight))
+        let weights = pplns_weights_from(&table, pplns_max_shares, pplns_window_work)?;
+        let total: u128 = weights.values().copied().sum();
+        Ok((weights.get(address).copied().unwrap_or(0), total))
     }
 
     pub fn work_since_timestamp(&self, since_ts: u64) -> Result<(u64, u64), LedgerError> {
@@ -411,20 +464,23 @@ impl PoolLedger {
         Ok((count, sum_work))
     }
 
-    pub fn mark_block_orphaned(&self, height: u64) -> Result<(), LedgerError> {
+    pub fn mark_block_orphaned(&self, height: u64, hash_hex: &str) -> Result<(), LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
         {
             let mut blocks = tx.open_table(BLOCKS_TABLE)?;
             let rec_opt: Option<PoolBlockRecord> = blocks
-                .get(height)?
+                .get((height, hash_hex))?
                 .map(|raw| serde_json::from_slice(raw.value()))
                 .transpose()?;
             if let Some(mut rec) = rec_opt {
+                if rec.settled {
+                    return Ok(());
+                }
                 rec.status = BlockStatus::Orphaned;
                 rec.settled = true;
                 let bytes = serde_json::to_vec(&rec)?;
-                blocks.insert(height, bytes.as_slice())?;
+                blocks.insert((height, hash_hex), bytes.as_slice())?;
             }
         }
         tx.commit()?;
@@ -435,7 +491,8 @@ impl PoolLedger {
     pub fn settle_confirmed_block(
         &self,
         height: u64,
-        fee_bps: u16,
+        hash_hex: &str,
+        fallback_fee_bps: u16,
         fee_address: Option<&str>,
     ) -> Result<(), LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
@@ -444,7 +501,7 @@ impl PoolLedger {
             let mut blocks = tx.open_table(BLOCKS_TABLE)?;
             let mut miners = tx.open_table(MINERS_TABLE)?;
             let blk_opt: Option<PoolBlockRecord> = blocks
-                .get(height)?
+                .get((height, hash_hex))?
                 .map(|raw| serde_json::from_slice(raw.value()))
                 .transpose()?;
             let Some(mut blk) = blk_opt else {
@@ -454,7 +511,7 @@ impl PoolLedger {
                 return Ok(());
             }
 
-            let eff_fee_bps = u64::from(fee_bps.min(5_000));
+            let eff_fee_bps = u64::from(blk.fee_bps.unwrap_or(fallback_fee_bps).min(5_000));
             let mut fee_grains = if fee_address.is_some() && eff_fee_bps > 0 {
                 blk.reward_grains.saturating_mul(eff_fee_bps) / 10_000
             } else {
@@ -508,24 +565,82 @@ impl PoolLedger {
             blk.status = BlockStatus::Confirmed;
             blk.settled = true;
             let bbytes = serde_json::to_vec(&blk)?;
-            blocks.insert(height, bbytes.as_slice())?;
+            blocks.insert((height, hash_hex), bbytes.as_slice())?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Deduct paid/fee grains from miner pending balances and append a confirmed PayoutRecord.
-    pub fn record_payout(
+    /// Debit miner balances and persist the signed transaction before it is broadcast, so a crash
+    /// between broadcast and bookkeeping can be reconciled instead of paying twice.
+    pub fn prepare_payout(&self, pending: &PendingPayout) -> Result<(), LedgerError> {
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(PENDING_PAYOUTS_TABLE)?;
+            if table.get(pending.txid_hex.as_str())?.is_some() {
+                return Err(LedgerError::Invalid(format!(
+                    "payout {} already prepared",
+                    pending.txid_hex
+                )));
+            }
+            let mut miners = tx.open_table(MINERS_TABLE)?;
+            for (addr, debit, paid_net) in &pending.debits_and_payouts {
+                if paid_net > debit {
+                    return Err(LedgerError::Invalid(format!(
+                        "payout to {addr} exceeds its debit"
+                    )));
+                }
+                let mut acct: MinerAccount = match miners.get(addr.as_str())? {
+                    Some(v) => serde_json::from_slice(v.value())?,
+                    None => {
+                        return Err(LedgerError::Invalid(format!("unknown miner {addr}")));
+                    }
+                };
+                if acct.pending_grains < *debit {
+                    return Err(LedgerError::Invalid(format!(
+                        "{addr} pending {} below debit {debit}",
+                        acct.pending_grains
+                    )));
+                }
+                acct.pending_grains -= debit;
+                let bytes = serde_json::to_vec(&acct)?;
+                miners.insert(addr.as_str(), bytes.as_slice())?;
+            }
+            let bytes = serde_json::to_vec(pending)?;
+            table.insert(pending.txid_hex.as_str(), bytes.as_slice())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_pending_payouts(&self) -> Result<Vec<PendingPayout>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(PENDING_PAYOUTS_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (_, val) = item?;
+            out.push(serde_json::from_slice(val.value())?);
+        }
+        Ok(out)
+    }
+
+    pub fn complete_payout(
         &self,
         txid_hex: &str,
-        debits_and_payouts: &[(String, u64, u64)],
-        tx_fee_grains: u64,
         timestamp: u64,
-    ) -> Result<PayoutRecord, LedgerError> {
+    ) -> Result<Option<PayoutRecord>, LedgerError> {
         let _guard = self.write_lock.lock().unwrap();
         let tx = self.db.begin_write()?;
         let payout_rec;
         {
+            let mut pending_table = tx.open_table(PENDING_PAYOUTS_TABLE)?;
+            let removed = pending_table.remove(txid_hex)?;
+            let pending: PendingPayout = match removed {
+                Some(v) => serde_json::from_slice(v.value())?,
+                None => return Ok(None),
+            };
+
             let mut meta = tx.open_table(META_TABLE)?;
             let id = meta
                 .get(META_NEXT_PAYOUT_SEQ)?
@@ -534,19 +649,17 @@ impl PoolLedger {
             meta.insert(META_NEXT_PAYOUT_SEQ, id + 1)?;
 
             let mut miners = tx.open_table(MINERS_TABLE)?;
-            let mut recipients = Vec::with_capacity(debits_and_payouts.len());
+            let mut recipients = Vec::with_capacity(pending.debits_and_payouts.len());
             let mut total_sent = 0u64;
-
-            for (addr, debit_pending, paid_net) in debits_and_payouts {
-                let acct_opt: Option<MinerAccount> = miners
+            for (addr, _, paid_net) in &pending.debits_and_payouts {
+                let existing: Option<MinerAccount> = miners
                     .get(addr.as_str())?
                     .map(|raw| serde_json::from_slice(raw.value()))
                     .transpose()?;
-                if let Some(mut acct) = acct_opt {
-                    acct.pending_grains = acct.pending_grains.saturating_sub(*debit_pending);
+                if let Some(mut acct) = existing {
                     acct.paid_grains = acct.paid_grains.saturating_add(*paid_net);
-                    let mbytes = serde_json::to_vec(&acct)?;
-                    miners.insert(addr.as_str(), mbytes.as_slice())?;
+                    let bytes = serde_json::to_vec(&acct)?;
+                    miners.insert(addr.as_str(), bytes.as_slice())?;
                 }
                 recipients.push((addr.clone(), *paid_net));
                 total_sent = total_sent.saturating_add(*paid_net);
@@ -554,9 +667,10 @@ impl PoolLedger {
 
             payout_rec = PayoutRecord {
                 id,
-                txid_hex: txid_hex.to_owned(),
+                txid_hex: pending.txid_hex.clone(),
                 total_grains: total_sent,
-                fee_paid_grains: tx_fee_grains,
+                fee_paid_grains: pending.fee_paid_grains,
+                fee_charged_grains: pending.fee_charged_grains,
                 recipient_count: recipients.len(),
                 recipients,
                 timestamp,
@@ -566,7 +680,36 @@ impl PoolLedger {
             payouts.insert(id, pbytes.as_slice())?;
         }
         tx.commit()?;
-        Ok(payout_rec)
+        Ok(Some(payout_rec))
+    }
+
+    pub fn abort_payout(&self, txid_hex: &str) -> Result<bool, LedgerError> {
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        {
+            let mut pending_table = tx.open_table(PENDING_PAYOUTS_TABLE)?;
+            let removed = pending_table.remove(txid_hex)?;
+            let pending: PendingPayout = match removed {
+                Some(v) => serde_json::from_slice(v.value())?,
+                None => return Ok(false),
+            };
+            let mut miners = tx.open_table(MINERS_TABLE)?;
+            for (addr, debit, _) in &pending.debits_and_payouts {
+                let existing: Option<MinerAccount> = miners
+                    .get(addr.as_str())?
+                    .map(|raw| serde_json::from_slice(raw.value()))
+                    .transpose()?;
+                let mut acct = existing.unwrap_or_else(|| MinerAccount {
+                    address: addr.clone(),
+                    ..MinerAccount::default()
+                });
+                acct.pending_grains = acct.pending_grains.saturating_add(*debit);
+                let bytes = serde_json::to_vec(&acct)?;
+                miners.insert(addr.as_str(), bytes.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Migrate any legacy `xsl1:<64-hex>` keys/records to canonical Bech32m (`xsl1p...`) inside a
@@ -653,10 +796,11 @@ impl PoolLedger {
 
             // 3. Rewrite PoolBlockRecord finder_address and collapse legacy PPLNS weight keys.
             let mut blocks = tx.open_table(BLOCKS_TABLE)?;
-            let mut block_updates: Vec<(u64, PoolBlockRecord)> = Vec::new();
+            let mut block_updates: Vec<((u64, String), PoolBlockRecord)> = Vec::new();
             {
                 for item in blocks.iter()? {
-                    let (h, v) = item?;
+                    let (k, v) = item?;
+                    let (h, hash_key) = k.value();
                     let mut blk: PoolBlockRecord = serde_json::from_slice(v.value())?;
                     let mut changed = false;
                     if !blk.finder_address.is_empty() {
@@ -678,13 +822,13 @@ impl PoolLedger {
                         changed = true;
                     }
                     if changed {
-                        block_updates.push((h.value(), blk));
+                        block_updates.push(((h, hash_key.to_owned()), blk));
                     }
                 }
             }
-            for (h, blk) in block_updates {
+            for ((h, hash_key), blk) in block_updates {
                 let bbytes = serde_json::to_vec(&blk)?;
-                blocks.insert(h, bbytes.as_slice())?;
+                blocks.insert((h, hash_key.as_str()), bbytes.as_slice())?;
                 migrated = migrated.saturating_add(1);
             }
         }
@@ -698,6 +842,280 @@ mod tests {
     use super::*;
     use scruple::crypto::format_address_bech32m;
     use scruple::params::Network;
+
+    fn open_ledger(tag: &str) -> (PoolLedger, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_pool_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        (PoolLedger::open(&dir.join("pool.redb")).unwrap(), dir)
+    }
+
+    fn share(l: &PoolLedger, addr: &str, diff: u64) {
+        l.record_accepted_share(addr, "w", "a", diff, diff, 1, 1000, 10_000)
+            .unwrap();
+    }
+
+    fn found(l: &PoolLedger, height: u64, hash: &str, reward: u64, fee_bps: u16, window: u64) {
+        l.record_found_block(height, hash, reward, "finder", "w", 2000, 10_000, window, 0, 0, fee_bps)
+            .unwrap();
+    }
+
+    fn pending(l: &PoolLedger, addr: &str) -> u64 {
+        l.get_miner(addr).unwrap().map(|m| m.pending_grains).unwrap_or(0)
+    }
+
+    #[test]
+    fn settle_splits_proportionally_and_conserves_reward() {
+        let (l, dir) = open_ledger("split");
+        share(&l, "a", 100);
+        share(&l, "b", 200);
+        share(&l, "c", 300);
+        found(&l, 5, "h5", 1_000_000_007, 0, 0);
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+        let total = pending(&l, "a") + pending(&l, "b") + pending(&l, "c");
+        assert_eq!(total, 1_000_000_007);
+        assert_eq!(pending(&l, "a"), 166_666_667);
+        assert_eq!(pending(&l, "b"), 333_333_335);
+        assert_eq!(pending(&l, "c"), 500_000_005);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_with_fee_credits_fee_address_and_conserves_reward() {
+        let (l, dir) = open_ledger("fee");
+        share(&l, "a", 1);
+        share(&l, "b", 1);
+        found(&l, 5, "h5", 100_000_001, 250, 0);
+        l.settle_confirmed_block(5, "h5", 250, Some("fee")).unwrap();
+        assert_eq!(pending(&l, "fee"), 2_500_000);
+        assert_eq!(
+            pending(&l, "a") + pending(&l, "b") + pending(&l, "fee"),
+            100_000_001
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_without_fee_address_charges_no_fee() {
+        let (l, dir) = open_ledger("nofee");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 1_000, 500, 0);
+        l.settle_confirmed_block(5, "h5", 500, None).unwrap();
+        assert_eq!(pending(&l, "a"), 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_fee_is_capped_at_fifty_percent() {
+        let (l, dir) = open_ledger("feecap");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 1_000, 10_000, 0);
+        l.settle_confirmed_block(5, "h5", 10_000, Some("fee")).unwrap();
+        assert_eq!(pending(&l, "fee"), 500);
+        assert_eq!(pending(&l, "a"), 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_uses_fee_bps_recorded_when_block_was_found() {
+        let (l, dir) = open_ledger("feesnap");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 10_000, 100, 0);
+        l.settle_confirmed_block(5, "h5", 400, Some("fee")).unwrap();
+        assert_eq!(pending(&l, "fee"), 100);
+        assert_eq!(pending(&l, "a"), 9_900);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_twice_credits_once() {
+        let (l, dir) = open_ledger("twice");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 1_000, 0, 0);
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+        assert_eq!(pending(&l, "a"), 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_block_credits_nothing_and_cannot_be_settled() {
+        let (l, dir) = open_ledger("orphan");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 1_000, 0, 0);
+        l.mark_block_orphaned(5, "h5").unwrap();
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+        assert_eq!(pending(&l, "a"), 0);
+        let blk = &l.list_blocks().unwrap()[0];
+        assert_eq!(blk.status, BlockStatus::Orphaned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_blocks_at_the_same_height_are_kept_apart() {
+        let (l, dir) = open_ledger("sameheight");
+        share(&l, "a", 1);
+        found(&l, 5, "h5a", 1_000, 0, 0);
+        found(&l, 5, "h5b", 2_000, 0, 0);
+        assert_eq!(l.list_blocks().unwrap().len(), 2);
+        l.mark_block_orphaned(5, "h5a").unwrap();
+        l.settle_confirmed_block(5, "h5b", 0, None).unwrap();
+        assert_eq!(pending(&l, "a"), 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_the_same_block_twice_is_a_no_op() {
+        let (l, dir) = open_ledger("dupblock");
+        share(&l, "a", 1);
+        found(&l, 5, "h5", 1_000, 0, 0);
+        found(&l, 5, "h5", 1_000, 0, 0);
+        assert_eq!(l.list_blocks().unwrap().len(), 1);
+        assert_eq!(l.get_miner("finder").unwrap().unwrap().blocks_found, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pplns_window_is_bounded_by_work_not_share_count() {
+        let (l, dir) = open_ledger("window");
+        share(&l, "old", 1_000);
+        share(&l, "mid", 400);
+        share(&l, "new", 300);
+        found(&l, 5, "h5", 1_000, 0, 500);
+        let blk = &l.list_blocks().unwrap()[0];
+        assert_eq!(blk.pplns_weights.get("new"), Some(&300));
+        assert_eq!(blk.pplns_weights.get("mid"), Some(&200));
+        assert_eq!(blk.pplns_weights.get("old"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pplns_window_respects_share_count_cap() {
+        let (l, dir) = open_ledger("windowcap");
+        for _ in 0..5 {
+            share(&l, "a", 10);
+        }
+        l.record_found_block(5, "h5", 1_000, "f", "w", 1, 2, 0, 0, 0, 0)
+            .unwrap();
+        let blk = &l.list_blocks().unwrap()[0];
+        assert_eq!(blk.pplns_weights.get("a"), Some(&20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_without_shares_goes_to_the_finder() {
+        let (l, dir) = open_ledger("finder");
+        found(&l, 5, "h5", 1_000, 0, 0);
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+        assert_eq!(pending(&l, "finder"), 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn payout_for(l: &PoolLedger, txid: &str, rows: &[(&str, u64, u64)]) -> PendingPayout {
+        let _ = l;
+        PendingPayout {
+            txid_hex: txid.into(),
+            raw_hex: "00".into(),
+            debits_and_payouts: rows.iter().map(|(a, d, p)| ((*a).into(), *d, *p)).collect(),
+            spent_outpoints: Vec::new(),
+            fee_paid_grains: 0,
+            fee_charged_grains: rows.iter().map(|(_, d, p)| d - p).sum(),
+            created_at: 1,
+        }
+    }
+
+    fn settled_miners(l: &PoolLedger) {
+        share(l, "a", 1);
+        share(l, "b", 1);
+        found(l, 5, "h5", 20_000_000, 0, 0);
+        l.settle_confirmed_block(5, "h5", 0, None).unwrap();
+    }
+
+    #[test]
+    fn prepare_payout_debits_before_broadcast_and_complete_records_it() {
+        let (l, dir) = open_ledger("prep");
+        settled_miners(&l);
+        let p = payout_for(&l, "tx1", &[("a", 10_000_000, 9_990_000), ("b", 10_000_000, 9_990_000)]);
+        l.prepare_payout(&p).unwrap();
+        assert_eq!(pending(&l, "a"), 0);
+        assert_eq!(l.list_pending_payouts().unwrap().len(), 1);
+        assert!(l.list_payouts(10).unwrap().is_empty());
+
+        let rec = l.complete_payout("tx1", 9).unwrap().unwrap();
+        assert_eq!(rec.total_grains, 19_980_000);
+        assert_eq!(rec.fee_charged_grains, 20_000);
+        assert_eq!(l.get_miner("a").unwrap().unwrap().paid_grains, 9_990_000);
+        assert!(l.list_pending_payouts().unwrap().is_empty());
+        assert!(l.complete_payout("tx1", 9).unwrap().is_none());
+        assert_eq!(l.list_payouts(10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_payout_restores_balances_exactly_once() {
+        let (l, dir) = open_ledger("abort");
+        settled_miners(&l);
+        let before = pending(&l, "a");
+        let p = payout_for(&l, "tx1", &[("a", before, before - 1_000)]);
+        l.prepare_payout(&p).unwrap();
+        assert_eq!(pending(&l, "a"), 0);
+        assert!(l.abort_payout("tx1").unwrap());
+        assert!(!l.abort_payout("tx1").unwrap());
+        assert_eq!(pending(&l, "a"), before);
+        assert_eq!(l.get_miner("a").unwrap().unwrap().paid_grains, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_payout_rejects_overdraft_and_double_prepare() {
+        let (l, dir) = open_ledger("overdraft");
+        settled_miners(&l);
+        let too_much = payout_for(&l, "tx1", &[("a", 999_999_999, 999_999_000)]);
+        assert!(l.prepare_payout(&too_much).is_err());
+        assert_eq!(pending(&l, "a"), 10_000_000);
+
+        let ok = payout_for(&l, "tx2", &[("a", 10_000_000, 9_999_000)]);
+        l.prepare_payout(&ok).unwrap();
+        assert!(l.prepare_payout(&ok).is_err());
+        let unknown = payout_for(&l, "tx3", &[("nobody", 1, 1)]);
+        assert!(l.prepare_payout(&unknown).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_payout_survives_reopen_and_is_not_paid_twice() {
+        let (l, dir) = open_ledger("reopen");
+        settled_miners(&l);
+        let p = payout_for(&l, "tx1", &[("a", 10_000_000, 9_999_000)]);
+        l.prepare_payout(&p).unwrap();
+        drop(l);
+        let l = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        assert_eq!(pending(&l, "a"), 0);
+        let leftovers = l.list_pending_payouts().unwrap();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].txid_hex, "tx1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_liabilities_equal_credits_minus_payouts() {
+        let (l, dir) = open_ledger("conserve");
+        settled_miners(&l);
+        let p = payout_for(&l, "tx1", &[("a", 10_000_000, 9_999_000)]);
+        l.prepare_payout(&p).unwrap();
+        l.complete_payout("tx1", 1).unwrap();
+        let miners = l.list_miners().unwrap();
+        let pending_sum: u64 = miners.iter().map(|m| m.pending_grains).sum();
+        let paid_sum: u64 = miners.iter().map(|m| m.paid_grains).sum();
+        let fee_charged: u64 = l.list_payouts(10).unwrap().iter().map(|r| r.fee_charged_grains).sum();
+        assert_eq!(pending_sum + paid_sum + fee_charged, 20_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn migrate_legacy_addresses_merges_balances_shares_and_weights_idempotently() {
@@ -732,8 +1150,10 @@ mod tests {
                 "rig1",
                 1010,
                 100,
+                0,
                 350,
                 500,
+                0,
             )
             .unwrap();
         assert_eq!(blk.finder_address, legacy);

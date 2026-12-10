@@ -1088,9 +1088,8 @@ impl PoolCoordinator {
             .unwrap_or(0);
 
         // 3. Persist valid share & adapt worker VarDiff.
-        let acct = self
-            .ledger
-            .record_accepted_share(
+        let record_share = || {
+            self.ledger.record_accepted_share(
                 &worker.address,
                 &worker.worker_name,
                 &worker.agent,
@@ -1100,7 +1099,20 @@ impl PoolCoordinator {
                 now_secs,
                 self.config.pplns_shares,
             )
-            .unwrap_or_default();
+        };
+        let acct = match record_share().or_else(|_| record_share()) {
+            Ok(acct) => acct,
+            Err(e) => {
+                eprintln!("[pool] failed to record accepted share for {}: {e}", worker.address);
+                return ShareSubmitOutcome {
+                    accepted: false,
+                    block_found: false,
+                    share_difficulty: worker.share_difficulty,
+                    account: MinerAccount::default(),
+                    reason: Some("share could not be recorded, retry".into()),
+                };
+            }
+        };
 
         let (next_diff, round_work_snap) = {
             let mut guard = self.inner.lock().unwrap();
@@ -1177,17 +1189,36 @@ impl PoolCoordinator {
                         .map(|o| o.amount)
                         .unwrap_or(BLOCK_REWARD);
 
-                    let _ = self.ledger.record_found_block(
-                        h_accepted,
-                        &bhash,
-                        reward,
-                        &worker.address,
-                        &worker.worker_name,
-                        now_secs,
-                        self.config.pplns_shares,
-                        round_work_snap,
-                        expected_work,
-                    );
+                    let window_work = self.config.pplns_window_work(expected_work);
+                    let mut recorded = false;
+                    for _ in 0..3 {
+                        match self.ledger.record_found_block(
+                            h_accepted,
+                            &bhash,
+                            reward,
+                            &worker.address,
+                            &worker.worker_name,
+                            now_secs,
+                            self.config.pplns_shares,
+                            window_work,
+                            round_work_snap,
+                            expected_work,
+                            self.config.fee_bps,
+                        ) {
+                            Ok(_) => {
+                                recorded = true;
+                                break;
+                            }
+                            Err(e) => eprintln!(
+                                "[pool] CRITICAL failed to record found block {bhash} at {h_accepted}: {e}"
+                            ),
+                        }
+                    }
+                    if !recorded {
+                        eprintln!(
+                            "[pool] CRITICAL block {bhash} at height {h_accepted} was accepted by the node but is NOT in the ledger; credit it manually"
+                        );
+                    }
                     {
                         let mut guard = self.inner.lock().unwrap();
                         guard.pool_round_shares = 0;
@@ -1532,9 +1563,16 @@ impl PoolCoordinator {
             (list, mh, ph)
         };
 
+        let window_work = {
+            let bits = self.inner.lock().unwrap().chain_target_bits;
+            let expected = work_from_bits(bits)
+                .map(|u| u256_to_f64(&u).round().clamp(1.0, u64::MAX as f64) as u64)
+                .unwrap_or(0);
+            self.config.pplns_window_work(expected)
+        };
         let (miner_w, total_w) = self
             .ledger
-            .current_pplns_share_for_address(&canon, self.config.pplns_shares)
+            .current_pplns_share_for_address(&canon, self.config.pplns_shares, window_work)
             .unwrap_or((0, 0));
         let share_frac = if total_w > 0 {
             (miner_w as f64) / (total_w as f64)

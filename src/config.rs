@@ -55,9 +55,13 @@ pub struct PoolConfig {
     )]
     pub min_payout_grains: u64,
 
-    /// PPLNS lookback factor relative to recent share window (number of shares in round window)
-    #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 2_000)]
+    /// PPLNS hard cap on the number of recent shares examined when snapshotting a block
+    #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 200_000)]
     pub pplns_shares: usize,
+
+    /// PPLNS window length as a multiple of the expected work of one network block (0 = share cap only)
+    #[arg(long, env = "SCRUPLE_POOL_PPLNS_WINDOW_FACTOR", default_value_t = 2)]
+    pub pplns_window_factor: u64,
 
     /// Starting share difficulty assigned to newly connected workers (also seeded from reported_hps when higher)
     #[arg(long, env = "SCRUPLE_POOL_INITIAL_SHARE_DIFF", default_value_t = 8_192)]
@@ -97,6 +101,10 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn pplns_window_work(&self, expected_block_work: u64) -> u64 {
+        expected_block_work.saturating_mul(self.pplns_window_factor)
+    }
+
     pub fn template_poll_interval(&self) -> Duration {
         Duration::from_millis(self.template_poll_ms.clamp(200, 10_000))
     }

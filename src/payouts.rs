@@ -4,21 +4,208 @@ use std::sync::Arc;
 use scruple::crypto::{parse_address_for_network, Hash32};
 use scruple::params::{DUST_FLOOR, MIN_RELAY_FEE_PER_BYTE};
 use scruple::rpc::{ChainInfo, SpendableUtxo, MAX_ADDR_HASH_FILTER};
-use scruple::types::OutPoint;
+use scruple::types::{OutPoint, Transaction, Utxo};
+use scruple::wallet::TxBuildPreview;
 
-use crate::coordinator::{format_network_address, now_unix_secs, PoolCoordinator};
-use crate::ledger::BlockStatus;
+use crate::coordinator::{now_unix_secs, PoolCoordinator};
+use crate::ledger::{BlockStatus, PendingPayout};
 
-const MAX_RECIPIENTS_PER_TX: usize = 64;
+pub const MAX_RECIPIENTS_PER_TX: usize = 64;
+pub const MAX_FEE_SHARE_DIVISOR: u64 = 20;
+
+/// Spread `fee` over the miners pro-rata to their pending balance. Nobody pays more than
+/// `pending / MAX_FEE_SHARE_DIVISOR`; whatever the caps leave uncovered stays with the pool.
+pub fn allocate_fee(fee: u64, pendings: &[u64]) -> Vec<u64> {
+    let total: u128 = pendings.iter().map(|p| u128::from(*p)).sum();
+    if total == 0 || fee == 0 {
+        return vec![0; pendings.len()];
+    }
+    let caps: Vec<u64> = pendings
+        .iter()
+        .map(|p| p / MAX_FEE_SHARE_DIVISOR)
+        .collect();
+    let mut shares: Vec<u64> = pendings
+        .iter()
+        .zip(&caps)
+        .map(|(p, cap)| (((u128::from(fee) * u128::from(*p)) / total) as u64).min(*cap))
+        .collect();
+    let mut remainder = fee.saturating_sub(shares.iter().sum());
+    let mut order: Vec<usize> = (0..pendings.len()).collect();
+    order.sort_by(|a, b| pendings[*b].cmp(&pendings[*a]).then(a.cmp(b)));
+    while remainder > 0 {
+        let mut progressed = false;
+        for i in &order {
+            if remainder == 0 {
+                break;
+            }
+            if shares[*i] < caps[*i] {
+                shares[*i] += 1;
+                remainder -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    shares
+}
+
+async fn wallet_address_hashes(coord: &Arc<PoolCoordinator>) -> Vec<String> {
+    let guard = coord.pool_wallet.lock().unwrap();
+    guard
+        .wallet
+        .keys
+        .iter()
+        .filter_map(|k| k.addr_hash().ok().map(hex::encode))
+        .collect()
+}
+
+async fn fetch_spendable(
+    coord: &Arc<PoolCoordinator>,
+    addr_hashes_hex: &[String],
+) -> Result<Vec<SpendableUtxo>, String> {
+    let mut spendable: Vec<SpendableUtxo> = Vec::new();
+    for chunk in addr_hashes_hex.chunks(MAX_ADDR_HASH_FILTER) {
+        let val = coord
+            .node_rpc_call("utxos", serde_json::json!({ "addr_hashes": chunk }))
+            .await?;
+        let part: Vec<SpendableUtxo> =
+            serde_json::from_value(val).map_err(|e| format!("bad SpendableUtxo list: {e}"))?;
+        spendable.extend(part);
+    }
+    Ok(spendable)
+}
+
+async fn fetch_seen_addresses(
+    coord: &Arc<PoolCoordinator>,
+    addr_hashes_hex: &[String],
+) -> HashSet<Hash32> {
+    let mut seen: HashSet<Hash32> = HashSet::new();
+    for chunk in addr_hashes_hex.chunks(MAX_ADDR_HASH_FILTER) {
+        let Ok(val) = coord
+            .node_rpc_call(
+                "seen_addresses",
+                serde_json::json!({ "addr_hashes": chunk }),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Ok(list) = serde_json::from_value::<Vec<String>>(val) else {
+            continue;
+        };
+        for h in list {
+            if let Ok(raw) = hex::decode(&h) {
+                if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                    seen.insert(arr);
+                }
+            }
+        }
+    }
+    seen
+}
+
+async fn node_knows_tx(coord: &Arc<PoolCoordinator>, txid_hex: &str) -> bool {
+    coord
+        .node_rpc_call("get_tx", serde_json::json!({ "txid": txid_hex }))
+        .await
+        .is_ok()
+}
+
+fn mark_in_flight(coord: &Arc<PoolCoordinator>, ops: &[OutPoint]) {
+    let mut inf = coord.in_flight_outpoints.lock().unwrap();
+    for op in ops {
+        inf.insert(*op);
+    }
+}
+
+/// Finish payouts that were prepared (miners debited, tx signed) but never marked complete, for
+/// example because the pool crashed around the broadcast. A payout is completed when the node
+/// has the transaction or accepts it again, and refunded only when it was rejected and its inputs
+/// are all still unspent.
+pub async fn reconcile_pending_payouts(coord: &Arc<PoolCoordinator>) -> Result<(), String> {
+    let pending = coord.ledger.list_pending_payouts().map_err(|e| e.to_string())?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let hashes = wallet_address_hashes(coord).await;
+    let live_ops: HashSet<OutPoint> = fetch_spendable(coord, &hashes)
+        .await?
+        .into_iter()
+        .map(|s| s.outpoint)
+        .collect();
+
+    for p in pending {
+        let known = node_knows_tx(coord, &p.txid_hex).await
+            || coord
+                .node_rpc_call(
+                    "submit_tx",
+                    serde_json::json!({ "tx_hex": p.raw_hex, "fast_fluff": true }),
+                )
+                .await
+                .is_ok();
+        let all_inputs_unspent = p.spent_outpoints.iter().all(|op| live_ops.contains(op));
+        if known || !all_inputs_unspent {
+            coord
+                .ledger
+                .complete_payout(&p.txid_hex, now_unix_secs())
+                .map_err(|e| e.to_string())?;
+            mark_in_flight(coord, &p.spent_outpoints);
+            eprintln!("[payouts] reconciled payout {} as sent", p.txid_hex);
+        } else {
+            coord
+                .ledger
+                .abort_payout(&p.txid_hex)
+                .map_err(|e| e.to_string())?;
+            eprintln!(
+                "[payouts] payout {} was never accepted, balances restored",
+                p.txid_hex
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_payout_tx(
+    coord: &Arc<PoolCoordinator>,
+    usable: &[(OutPoint, Utxo)],
+    recipients: &[(u8, Hash32, u64)],
+    seen_addrs: &HashSet<Hash32>,
+    persist: bool,
+) -> Result<(Transaction, TxBuildPreview), String> {
+    let mut guard = coord.pool_wallet.lock().unwrap();
+    let res = guard
+        .wallet
+        .build_and_sign_multi_recipient_tx(
+            usable,
+            None,
+            recipients,
+            MIN_RELAY_FEE_PER_BYTE,
+            None,
+            |h| seen_addrs.contains(h),
+        )
+        .map_err(|e| format!("build pool payout tx: {e}"))?;
+    if persist {
+        let pass = guard.passphrase.clone();
+        let path = guard.path.clone();
+        guard
+            .wallet
+            .save_with_passphrase(&path, pass.as_deref())
+            .map_err(|e| format!("save pool wallet: {e}"))?;
+    }
+    Ok(res)
+}
 
 /// Settle matured blocks (confirming on-chain hash vs orphan) and broadcast multi-output payouts
 /// to miners exceeding `min_payout_grains`.
 pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), String> {
+    reconcile_pending_payouts(coord).await?;
+
     let info_val = coord.node_rpc_call("info", serde_json::json!({})).await?;
     let info: ChainInfo =
         serde_json::from_value(info_val).map_err(|e| format!("bad ChainInfo: {e}"))?;
 
-    // 1. Settle matured immature blocks.
     let fee_addr = coord.active_fee_address();
     let immature = coord
         .ledger
@@ -47,12 +234,17 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
             Some(ch) if ch.eq_ignore_ascii_case(&blk.hash_hex) => {
                 coord
                     .ledger
-                    .settle_confirmed_block(blk.height, coord.config.fee_bps, fee_addr.as_deref())
+                    .settle_confirmed_block(
+                        blk.height,
+                        &blk.hash_hex,
+                        coord.config.fee_bps,
+                        fee_addr.as_deref(),
+                    )
                     .map_err(|e| e.to_string())?;
                 eprintln!(
                     "[payouts] block #{} matured & settled (fee_bps={}, fee_addr={})",
                     blk.height,
-                    coord.config.fee_bps,
+                    blk.fee_bps.unwrap_or(coord.config.fee_bps),
                     fee_addr.as_deref().unwrap_or("none")
                 );
             }
@@ -63,15 +255,13 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
                 );
                 coord
                     .ledger
-                    .mark_block_orphaned(blk.height)
+                    .mark_block_orphaned(blk.height, &blk.hash_hex)
                     .map_err(|e| e.to_string())?;
             }
             None => {}
         }
     }
 
-    // 2. Collect miners eligible for batch payout, piggybacking accumulated pool fees
-    //    (e.g. a 1% community grain faucet or operator fee address) when a payout batch is already broadcasting.
     let min_payout = coord.config.min_payout_grains.max(DUST_FLOOR);
     let all_miners = coord.ledger.list_miners().map_err(|e| e.to_string())?;
     let mut eligible = all_miners
@@ -99,69 +289,12 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
         eligible.truncate(MAX_RECIPIENTS_PER_TX);
     }
 
-    // 3. Query node for pool wallet UTXOs + mempool state (for pruning confirmed in-flight tracking).
-    let (addr_hashes_hex, mempool_txids): (Vec<String>, HashSet<String>) = {
-        let mp_val = coord
-            .node_rpc_call("mempool", serde_json::json!({}))
-            .await
-            .unwrap_or_default();
-        let mp_ids = mp_val["txs"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v["txid"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+    let addr_hashes_hex = wallet_address_hashes(coord).await;
+    let spendable = fetch_spendable(coord, &addr_hashes_hex).await?;
+    let seen_addrs = fetch_seen_addresses(coord, &addr_hashes_hex).await;
 
-        let guard = coord.pool_wallet.lock().unwrap();
-        let list = guard
-            .wallet
-            .keys
-            .iter()
-            .filter_map(|k| k.addr_hash().ok().map(hex::encode))
-            .collect();
-        (list, mp_ids)
-    };
-    let _ = mempool_txids;
-
-    let mut spendable: Vec<SpendableUtxo> = Vec::new();
-    for chunk in addr_hashes_hex.chunks(MAX_ADDR_HASH_FILTER) {
-        let val = coord
-            .node_rpc_call("utxos", serde_json::json!({ "addr_hashes": chunk }))
-            .await?;
-        let part: Vec<SpendableUtxo> =
-            serde_json::from_value(val).map_err(|e| format!("bad SpendableUtxo list: {e}"))?;
-        spendable.extend(part);
-    }
-
-    let seen_addrs = {
-        let mut seen: HashSet<Hash32> = HashSet::new();
-        for chunk in addr_hashes_hex.chunks(MAX_ADDR_HASH_FILTER) {
-            if let Ok(val) = coord
-                .node_rpc_call(
-                    "seen_addresses",
-                    serde_json::json!({ "addr_hashes": chunk }),
-                )
-                .await
-            {
-                if let Ok(list) = serde_json::from_value::<Vec<String>>(val) {
-                    for h in list {
-                        if let Ok(raw) = hex::decode(&h) {
-                            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                                seen.insert(arr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        seen
-    };
-
-    // Prune `in_flight_outpoints` that are no longer present in the confirmed UTXO set.
     let live_ops: HashSet<OutPoint> = spendable.iter().map(|s| s.outpoint).collect();
-    let usable_mature: Vec<(OutPoint, scruple::types::Utxo)> = {
+    let usable_mature: Vec<(OutPoint, Utxo)> = {
         let mut inf = coord.in_flight_outpoints.lock().unwrap();
         inf.retain(|op| live_ops.contains(op));
         spendable
@@ -176,99 +309,155 @@ pub async fn run_settlement_cycle(coord: &Arc<PoolCoordinator>) -> Result<(), St
         return Ok(());
     }
 
-    // Build greedy batch capped by `available_grains` minus estimated tx byte fee.
     let est_fee_reserve =
         800u64 + (eligible.len() as u64) * 45 + (usable_mature.len() as u64) * 320;
     let max_send_budget = available_grains.saturating_sub(est_fee_reserve);
 
-    let mut recipients: Vec<(u8, Hash32, u64)> = Vec::new();
-    let mut debits_and_payouts: Vec<(String, u64, u64)> = Vec::new();
-    let mut running_sum = 0u64;
-
-    let per_recipient_fee = est_fee_reserve.div_ceil(eligible.len().max(1) as u64);
-
+    struct Candidate {
+        address: String,
+        ver: u8,
+        hash: Hash32,
+        pending: u64,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut budget_used = 0u64;
     for m in eligible {
-        let Ok((ver, hash, _)) = parse_address_for_network(&m.address, coord.config.network) else {
+        let Ok((ver, hash, _)) = parse_address_for_network(&m.address, coord.config.network)
+        else {
             continue;
         };
-        let fee_deduct = per_recipient_fee.min(m.pending_grains / 20);
-        let net_amt = m.pending_grains.saturating_sub(fee_deduct);
-        if net_amt < DUST_FLOOR {
+        if budget_used.saturating_add(m.pending_grains) > max_send_budget {
             continue;
         }
-        if running_sum.saturating_add(net_amt) > max_send_budget {
-            continue;
-        }
-        running_sum = running_sum.saturating_add(net_amt);
-        recipients.push((ver, hash, net_amt));
-        debits_and_payouts.push((m.address, m.pending_grains, net_amt));
+        budget_used = budget_used.saturating_add(m.pending_grains);
+        candidates.push(Candidate {
+            address: m.address,
+            ver,
+            hash,
+            pending: m.pending_grains,
+        });
     }
-
-    if recipients.is_empty() {
+    if candidates.is_empty() {
         return Ok(());
     }
 
-    // Sign batch transaction under wallet lock, then release before RPC broadcast.
-    let (tx, preview, spent_ops, used_change_hash) = {
-        let mut guard = coord.pool_wallet.lock().unwrap();
-        let pass = guard.passphrase.clone();
-        let path = guard.path.clone();
-        let res = guard
-            .wallet
-            .build_and_sign_multi_recipient_tx(
-                &usable_mature,
-                None,
-                &recipients,
-                MIN_RELAY_FEE_PER_BYTE,
-                None,
-                |h| seen_addrs.contains(h),
-            )
-            .map_err(|e| format!("build pool payout tx: {e}"))?;
-        guard
-            .wallet
-            .save_with_passphrase(&path, pass.as_deref())
-            .map_err(|e| format!("save pool wallet: {e}"))?;
-        let change_hash = res.0.outputs.last().and_then(|o| {
-            let is_recipient = recipients.iter().any(|(_, rh, _)| *rh == o.addr_hash);
-            (!is_recipient).then_some(o.addr_hash)
-        });
-        let spent: Vec<OutPoint> = res.0.inputs.clone();
-        (res.0, res.1, spent, change_hash)
-    };
-    let _ = used_change_hash;
+    let pendings: Vec<u64> = candidates.iter().map(|c| c.pending).collect();
+    let mut fee_target = est_fee_reserve;
+    let mut built: Option<(Transaction, TxBuildPreview, Vec<u64>)> = None;
+    for attempt in 0..3 {
+        let deductions = allocate_fee(fee_target, &pendings);
+        let recipients: Vec<(u8, Hash32, u64)> = candidates
+            .iter()
+            .zip(&deductions)
+            .map(|(c, d)| (c.ver, c.hash, c.pending - d))
+            .collect();
+        if recipients.iter().any(|(_, _, amt)| *amt < DUST_FLOOR) {
+            return Ok(());
+        }
+        let (tx, preview) = build_payout_tx(coord, &usable_mature, &recipients, &seen_addrs, false)?;
+        let charged: u64 = deductions.iter().sum();
+        let settled = preview.fee == charged || attempt == 2 || charged < fee_target;
+        let fee = preview.fee;
+        built = Some((tx, preview, deductions));
+        if settled {
+            break;
+        }
+        fee_target = fee;
+    }
+    let (_, _, deductions) = built.take().ok_or("payout build produced nothing")?;
+    let recipients: Vec<(u8, Hash32, u64)> = candidates
+        .iter()
+        .zip(&deductions)
+        .map(|(c, d)| (c.ver, c.hash, c.pending - d))
+        .collect();
+    let (tx, preview) = build_payout_tx(coord, &usable_mature, &recipients, &seen_addrs, true)?;
 
-    let raw_hex = hex::encode(tx.to_bytes());
+    let debits_and_payouts: Vec<(String, u64, u64)> = candidates
+        .iter()
+        .zip(&recipients)
+        .map(|(c, (_, _, net))| (c.address.clone(), c.pending, *net))
+        .collect();
+    let spent_ops: Vec<OutPoint> = tx.inputs.clone();
+    let txid_hex = hex::encode(tx.txid());
+    let pending = PendingPayout {
+        txid_hex: txid_hex.clone(),
+        raw_hex: hex::encode(tx.to_bytes()),
+        debits_and_payouts,
+        spent_outpoints: spent_ops.clone(),
+        fee_paid_grains: preview.fee,
+        fee_charged_grains: deductions.iter().sum(),
+        created_at: now_unix_secs(),
+    };
+
+    coord
+        .ledger
+        .prepare_payout(&pending)
+        .map_err(|e| format!("prepare payout: {e}"))?;
+    mark_in_flight(coord, &spent_ops);
+
     let resp = coord
         .node_rpc_call(
             "submit_tx",
-            serde_json::json!({ "tx_hex": raw_hex, "fast_fluff": true }),
+            serde_json::json!({ "tx_hex": pending.raw_hex, "fast_fluff": true }),
         )
-        .await?;
-
-    let txid_hex = resp["txid"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| hex::encode(tx.txid()));
-
-    {
-        let mut inf = coord.in_flight_outpoints.lock().unwrap();
-        for op in spent_ops {
-            inf.insert(op);
+        .await;
+    if let Err(e) = resp {
+        if !node_knows_tx(coord, &txid_hex).await {
+            coord
+                .ledger
+                .abort_payout(&txid_hex)
+                .map_err(|e| e.to_string())?;
+            let mut inf = coord.in_flight_outpoints.lock().unwrap();
+            for op in &spent_ops {
+                inf.remove(op);
+            }
+            return Err(format!("submit payout tx: {e}"));
         }
     }
 
     coord
         .ledger
-        .record_payout(&txid_hex, &debits_and_payouts, preview.fee, now_unix_secs())
+        .complete_payout(&txid_hex, now_unix_secs())
         .map_err(|e| e.to_string())?;
 
     eprintln!(
-        "[payouts] broadcast batch payout txid={} recipients={} fee={} gr",
+        "[payouts] broadcast batch payout txid={} recipients={} fee={} gr charged={} gr",
         txid_hex,
-        debits_and_payouts.len(),
-        preview.fee
+        pending.debits_and_payouts.len(),
+        pending.fee_paid_grains,
+        pending.fee_charged_grains
     );
-
-    let _ = format_network_address(1, &[0; 32], coord.config.network);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_fee_sums_to_fee_when_uncapped() {
+        let shares = allocate_fee(1_000, &[10_000_000, 30_000_000, 20_000_000]);
+        assert_eq!(shares.iter().sum::<u64>(), 1_000);
+        assert!(shares[1] > shares[2] && shares[2] > shares[0]);
+    }
+
+    #[test]
+    fn allocate_fee_never_exceeds_per_miner_cap() {
+        let pendings = [100_000u64, 100_000];
+        let shares = allocate_fee(1_000_000, &pendings);
+        assert_eq!(shares, vec![5_000, 5_000]);
+    }
+
+    #[test]
+    fn allocate_fee_zero_cases() {
+        assert_eq!(allocate_fee(0, &[10, 20]), vec![0, 0]);
+        assert_eq!(allocate_fee(50, &[]), Vec::<u64>::new());
+        assert_eq!(allocate_fee(50, &[0, 0]), vec![0, 0]);
+    }
+
+    #[test]
+    fn allocate_fee_rounding_remainder_is_distributed() {
+        let shares = allocate_fee(10, &[1_000_000, 1_000_000, 1_000_000]);
+        assert_eq!(shares.iter().sum::<u64>(), 10);
+    }
 }

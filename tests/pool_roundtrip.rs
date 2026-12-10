@@ -80,6 +80,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         fee_address_file: None,
         min_payout_grains: 10_000_000,
         pplns_shares: 100,
+        pplns_window_factor: 2,
         initial_share_diff: 8,
         min_share_diff: 1,
         target_share_secs: 5,
