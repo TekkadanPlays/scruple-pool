@@ -91,6 +91,7 @@ pub struct LeaderboardEntryDto {
     pub id: String,
     pub blocks_found: u64,
     pub hashrate_hps: u64,
+    pub peak_hashrate_hps: u64,
     pub best_difficulty: u64,
     pub hashrate_7d: Vec<u64>,
 }
@@ -415,12 +416,17 @@ fn build_leaderboard(
 ) -> Vec<LeaderboardEntryDto> {
     let mut rows: Vec<LeaderboardEntryDto> = miners
         .iter()
-        .map(|m| LeaderboardEntryDto {
-            id: miner_public_id(&m.address),
-            blocks_found: m.blocks_found,
-            hashrate_hps: live_hps.get(m.address.as_str()).copied().unwrap_or(0),
-            best_difficulty: m.best_difficulty,
-            hashrate_7d: sparklines.get(&m.address).cloned().unwrap_or_default(),
+        .map(|m| {
+            let series = sparklines.get(&m.address).cloned().unwrap_or_default();
+            let live = live_hps.get(m.address.as_str()).copied().unwrap_or(0);
+            LeaderboardEntryDto {
+                id: miner_public_id(&m.address),
+                blocks_found: m.blocks_found,
+                hashrate_hps: live,
+                peak_hashrate_hps: series.iter().copied().max().unwrap_or(0).max(live),
+                best_difficulty: m.best_difficulty,
+                hashrate_7d: series,
+            }
         })
         .filter(|e| e.blocks_found > 0 || e.hashrate_hps > 0 || e.best_difficulty > 0)
         .collect();
@@ -1808,6 +1814,8 @@ mod tests {
         let board = build_leaderboard(&miners, &live, &sparks, 10);
         assert_eq!(board.len(), 3);
         assert_eq!(board[0].hashrate_7d, vec![1, 2, 3]);
+        assert_eq!(board[0].peak_hashrate_hps, 3);
+        assert_eq!(board[2].peak_hashrate_hps, 777);
         assert!(board[1].hashrate_7d.is_empty());
         assert_eq!(board[0].id, miner_public_id("a"));
         assert_eq!(board[2].hashrate_hps, 777);
