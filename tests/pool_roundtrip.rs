@@ -129,7 +129,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let stats = coord.stats_snapshot();
-        if !stats.leaderboard.by_hashrate.is_empty() {
+        if stats.leaderboard.iter().any(|e| e.hashrate_hps > 0) {
             saw_leaderboard_hashrate = true;
         }
         if stats.blocks_found >= 3 {
@@ -172,7 +172,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         snap.top_miners.is_empty() && snap.active_worker_list.is_empty(),
         "public stats should redact miner addresses/worker names by default"
     );
-    assert!(!snap.leaderboard.by_best_share.is_empty());
+    assert!(!snap.leaderboard.is_empty());
     assert!(snap.network_difficulty_hashes > 0.0);
 
     let pub_blocks = coord.recent_blocks(10);

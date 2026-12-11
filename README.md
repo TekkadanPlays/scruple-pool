@@ -11,7 +11,7 @@ Any Scruple operator can run this standalone service alongside a local `scruple 
 - **PPLNS & automatic batch payouts:** Once a block hits coinbase maturity (`24` blocks on Mainnet), rewards distribute pro-rata across recent shares minus optional `--fee-bps` (e.g. for an operator or community Grain Faucet), paying out automatically in multi-output SQIsign transactions.
 - **Private-by-default public REST endpoints + Stratum-lite WebSocket (`ws://` / `wss://`):**
   - `GET /ws` and `GET /ws/pool` — `scruple-pool-v1` WebSocket endpoint
-  - `GET /api/v1/stats` — pool + network telemetry, a `leaderboard` (top miners by blocks, hashrate and best share), and 24h `hashrate_history` (miner addresses, worker names, and pending balances are omitted unless opted in with `--expose-public-miners`)
+  - `GET /api/v1/stats` — pool + network telemetry, a `leaderboard` (every active miner as a stable 8 character hash of its payout address, with blocks, live hashrate and best share), and 24h `hashrate_history` (miner addresses, worker names, and pending balances are omitted unless opted in with `--expose-public-miners`)
   - `GET /api/v1/blocks`, `/api/v1/payouts` — block maturity/effort and payout batch summaries (`finder_address` and `recipients` redacted by default)
   - `GET /api/v1/miner/<address>` — full-address capability lookup returning that miner's own active workers, share stats, pending/paid balance, and estimated next-block PPLNS share
   - `GET /healthz`

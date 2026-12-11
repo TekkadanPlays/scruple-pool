@@ -88,17 +88,10 @@ pub struct WorkerSummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaderboardEntryDto {
-    pub rank: usize,
+    pub id: String,
     pub blocks_found: u64,
     pub hashrate_hps: u64,
     pub best_difficulty: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LeaderboardDto {
-    pub by_blocks: Vec<LeaderboardEntryDto>,
-    pub by_hashrate: Vec<LeaderboardEntryDto>,
-    pub by_best_share: Vec<LeaderboardEntryDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,7 +164,7 @@ pub struct PoolStatsResponse {
     pub top_miners: Vec<MinerAccount>,
     pub active_worker_list: Vec<WorkerSummaryDto>,
     #[serde(default)]
-    pub leaderboard: LeaderboardDto,
+    pub leaderboard: Vec<LeaderboardEntryDto>,
     #[serde(default)]
     pub hashrate_history: Vec<HashratePointDto>,
 }
@@ -391,42 +384,40 @@ fn u256_to_f64(v: &U256) -> f64 {
     acc
 }
 
-const LEADERBOARD_SIZE: usize = 10;
+const LEADERBOARD_SIZE: usize = 100;
+const MINER_ID_CHARS: usize = 8;
 
-type LeaderRow = (u64, u64, u64);
+pub fn miner_public_id(address: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-pool-miner-id-v1\0");
+    hasher.update(address.as_bytes());
+    hex::encode(hasher.finalize().as_bytes())[..MINER_ID_CHARS].to_owned()
+}
 
 fn build_leaderboard(
     miners: &[MinerAccount],
     live_hps: &HashMap<&str, u64>,
     size: usize,
-) -> LeaderboardDto {
-    let rows: Vec<LeaderRow> = miners
+) -> Vec<LeaderboardEntryDto> {
+    let mut rows: Vec<LeaderboardEntryDto> = miners
         .iter()
-        .map(|m| {
-            let hps = live_hps.get(m.address.as_str()).copied().unwrap_or(0);
-            (m.blocks_found, hps, m.best_difficulty)
+        .map(|m| LeaderboardEntryDto {
+            id: miner_public_id(&m.address),
+            blocks_found: m.blocks_found,
+            hashrate_hps: live_hps.get(m.address.as_str()).copied().unwrap_or(0),
+            best_difficulty: m.best_difficulty,
         })
+        .filter(|e| e.blocks_found > 0 || e.hashrate_hps > 0 || e.best_difficulty > 0)
         .collect();
-    let rank = |key: fn(&LeaderRow) -> u64| -> Vec<LeaderboardEntryDto> {
-        let mut sorted: Vec<&LeaderRow> = rows.iter().filter(|r| key(r) > 0).collect();
-        sorted.sort_by(|a, b| key(b).cmp(&key(a)));
-        sorted
-            .into_iter()
-            .take(size)
-            .enumerate()
-            .map(|(i, r)| LeaderboardEntryDto {
-                rank: i + 1,
-                blocks_found: r.0,
-                hashrate_hps: r.1,
-                best_difficulty: r.2,
-            })
-            .collect()
-    };
-    LeaderboardDto {
-        by_blocks: rank(|r| r.0),
-        by_hashrate: rank(|r| r.1),
-        by_best_share: rank(|r| r.2),
-    }
+    rows.sort_by(|a, b| {
+        b.blocks_found
+            .cmp(&a.blocks_found)
+            .then(b.hashrate_hps.cmp(&a.hashrate_hps))
+            .then(b.best_difficulty.cmp(&a.best_difficulty))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows.truncate(size);
+    rows
 }
 
 fn sanitize_agent(raw: &str) -> String {
@@ -1762,23 +1753,25 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn leaderboard_ranks_each_category_independently() {
+    fn leaderboard_lists_active_miners_by_stable_hashed_id() {
         let acct = |a: &str, blocks: u64, best: u64| MinerAccount {
             address: a.to_owned(),
             blocks_found: blocks,
             best_difficulty: best,
             ..MinerAccount::default()
         };
-        let miners = vec![acct("a", 5, 10), acct("b", 1, 900), acct("c", 0, 0)];
+        let miners = vec![acct("a", 5, 10), acct("b", 1, 900), acct("c", 0, 0), acct("d", 0, 0)];
         let mut live = HashMap::new();
         live.insert("c", 777u64);
-        live.insert("a", 5u64);
         let board = build_leaderboard(&miners, &live, 10);
-        assert_eq!(board.by_blocks.len(), 2);
-        assert_eq!(board.by_blocks[0].blocks_found, 5);
-        assert_eq!(board.by_hashrate[0].hashrate_hps, 777);
-        assert_eq!(board.by_best_share[0].best_difficulty, 900);
-        assert_eq!(build_leaderboard(&miners, &live, 1).by_best_share.len(), 1);
+        assert_eq!(board.len(), 3);
+        assert_eq!(board[0].id, miner_public_id("a"));
+        assert_eq!(board[2].hashrate_hps, 777);
+        assert_eq!(board[0].id.len(), MINER_ID_CHARS);
+        assert_eq!(miner_public_id("a"), miner_public_id("a"));
+        assert_ne!(miner_public_id("a"), miner_public_id("b"));
+        assert!(board.iter().all(|e| e.id != "a"));
+        assert_eq!(build_leaderboard(&miners, &live, 1).len(), 1);
     }
 
     #[test]
