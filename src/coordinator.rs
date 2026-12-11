@@ -1575,17 +1575,12 @@ impl PoolCoordinator {
         });
 
         let mut live_hps: HashMap<&str, u64> = HashMap::new();
-        let mut live_names: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut live_workers: HashMap<&str, usize> = HashMap::new();
         for w in &workers {
             let e = live_hps.entry(w.address.as_str()).or_insert(0);
             *e = e.saturating_add(w.reported_hps);
-            live_names
-                .entry(w.address.as_str())
-                .or_default()
-                .insert(w.worker_name.trim());
+            *live_workers.entry(w.address.as_str()).or_insert(0) += 1;
         }
-        let live_workers: HashMap<&str, usize> =
-            live_names.into_iter().map(|(a, n)| (a, n.len())).collect();
         let sparklines = self.miner_sparklines(&miners);
         let leaderboard = build_leaderboard(
             &miners,
