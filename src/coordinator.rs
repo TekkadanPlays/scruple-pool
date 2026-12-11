@@ -1416,8 +1416,7 @@ impl PoolCoordinator {
             .map(|m| {
                 let per_worker = self.ledger.worker_work_since(&m.address, start).unwrap_or_default();
                 let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
-                let from = series_start(&per_worker, start, now);
-                (m.address.clone(), sparkline_points(&sum_buckets(&all), from, now))
+                (m.address.clone(), sparkline_points(&sum_buckets(&all), start, now))
             })
             .collect();
         *self.sparkline_cache.lock().unwrap() = Some((now, map.clone()));
@@ -1817,6 +1816,17 @@ mod tests {
         assert_ne!(miner_public_id("a"), miner_public_id("b"));
         assert!(board.iter().all(|e| e.id != "a"));
         assert_eq!(build_leaderboard(&miners, &live, &sparks, 1).len(), 1);
+    }
+
+    #[test]
+    fn sparkline_covers_the_whole_week_with_zeros_before_first_data() {
+        let now = 1_000_000_000u64;
+        let start = now - SPARKLINE_RANGE_SECS;
+        let recent = vec![(history_bucket(now - 600), WorkBucket { work: 3_000_000, accepted: 1, rejected: 0 })];
+        let points = sparkline_points(&recent, start, now);
+        assert!(points.len() >= SPARKLINE_POINTS - 1);
+        assert!(points[..points.len() - 3].iter().all(|p| *p == 0));
+        assert!(points.iter().any(|p| *p > 0));
     }
 
     #[test]
