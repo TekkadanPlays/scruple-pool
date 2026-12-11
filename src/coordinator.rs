@@ -92,6 +92,7 @@ pub struct LeaderboardEntryDto {
     pub blocks_found: u64,
     pub hashrate_hps: u64,
     pub best_difficulty: u64,
+    pub hashrate_7d: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +225,7 @@ pub struct PoolCoordinator {
     pub job_tx: broadcast::Sender<BroadcastWork>,
     pub started_at_unix: u64,
     rpc_cookie_cache: Mutex<Option<String>>,
+    sparkline_cache: Mutex<Option<(u64, HashMap<String, Vec<u64>>)>>,
     inner: Mutex<CoordinatorInner>,
     verify_sem: Arc<Semaphore>,
     rx_engine: Arc<Mutex<RandomXEngine>>,
@@ -386,6 +388,17 @@ fn u256_to_f64(v: &U256) -> f64 {
 
 const LEADERBOARD_SIZE: usize = 100;
 const MINER_ID_CHARS: usize = 8;
+const SPARKLINE_RANGE_SECS: u64 = 7 * 86_400;
+const SPARKLINE_POINTS: usize = 56;
+const SPARKLINE_CACHE_SECS: u64 = 300;
+
+fn sparkline_points(buckets: &[(u64, WorkBucket)], start: u64, now: u64) -> Vec<u64> {
+    let window = aligned_window(now.saturating_sub(start), SPARKLINE_POINTS);
+    aggregate_rates(buckets, start, now, window)
+        .into_iter()
+        .map(|p| p.hps)
+        .collect()
+}
 
 pub fn miner_public_id(address: &str) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -397,6 +410,7 @@ pub fn miner_public_id(address: &str) -> String {
 fn build_leaderboard(
     miners: &[MinerAccount],
     live_hps: &HashMap<&str, u64>,
+    sparklines: &HashMap<String, Vec<u64>>,
     size: usize,
 ) -> Vec<LeaderboardEntryDto> {
     let mut rows: Vec<LeaderboardEntryDto> = miners
@@ -406,6 +420,7 @@ fn build_leaderboard(
             blocks_found: m.blocks_found,
             hashrate_hps: live_hps.get(m.address.as_str()).copied().unwrap_or(0),
             best_difficulty: m.best_difficulty,
+            hashrate_7d: sparklines.get(&m.address).cloned().unwrap_or_default(),
         })
         .filter(|e| e.blocks_found > 0 || e.hashrate_hps > 0 || e.best_difficulty > 0)
         .collect();
@@ -590,6 +605,7 @@ impl PoolCoordinator {
             job_tx,
             started_at_unix: now_unix_secs(),
             rpc_cookie_cache: Mutex::new(None),
+            sparkline_cache: Mutex::new(None),
             inner: Mutex::new(CoordinatorInner {
                 current_job: None,
                 recent_jobs: VecDeque::with_capacity(8),
@@ -1384,6 +1400,29 @@ impl PoolCoordinator {
         Ok(used)
     }
 
+    fn miner_sparklines(&self, miners: &[MinerAccount]) -> HashMap<String, Vec<u64>> {
+        let now = now_unix_secs();
+        {
+            let cache = self.sparkline_cache.lock().unwrap();
+            if let Some((at, map)) = cache.as_ref() {
+                if now.saturating_sub(*at) < SPARKLINE_CACHE_SECS {
+                    return map.clone();
+                }
+            }
+        }
+        let start = now.saturating_sub(SPARKLINE_RANGE_SECS);
+        let map: HashMap<String, Vec<u64>> = miners
+            .iter()
+            .map(|m| {
+                let per_worker = self.ledger.worker_work_since(&m.address, start).unwrap_or_default();
+                let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
+                (m.address.clone(), sparkline_points(&sum_buckets(&all), start, now))
+            })
+            .collect();
+        *self.sparkline_cache.lock().unwrap() = Some((now, map.clone()));
+        map
+    }
+
     pub fn miner_history(
         &self,
         address: &str,
@@ -1509,7 +1548,8 @@ impl PoolCoordinator {
             let e = live_hps.entry(w.address.as_str()).or_insert(0);
             *e = e.saturating_add(w.reported_hps);
         }
-        let leaderboard = build_leaderboard(&miners, &live_hps, LEADERBOARD_SIZE);
+        let sparklines = self.miner_sparklines(&miners);
+        let leaderboard = build_leaderboard(&miners, &live_hps, &sparklines, LEADERBOARD_SIZE);
 
         let top_miners = if self.config.expose_public_miners {
             let mut pub_miners = miners;
@@ -1763,15 +1803,19 @@ mod tests {
         let miners = vec![acct("a", 5, 10), acct("b", 1, 900), acct("c", 0, 0), acct("d", 0, 0)];
         let mut live = HashMap::new();
         live.insert("c", 777u64);
-        let board = build_leaderboard(&miners, &live, 10);
+        let mut sparks = HashMap::new();
+        sparks.insert("a".to_owned(), vec![1u64, 2, 3]);
+        let board = build_leaderboard(&miners, &live, &sparks, 10);
         assert_eq!(board.len(), 3);
+        assert_eq!(board[0].hashrate_7d, vec![1, 2, 3]);
+        assert!(board[1].hashrate_7d.is_empty());
         assert_eq!(board[0].id, miner_public_id("a"));
         assert_eq!(board[2].hashrate_hps, 777);
         assert_eq!(board[0].id.len(), MINER_ID_CHARS);
         assert_eq!(miner_public_id("a"), miner_public_id("a"));
         assert_ne!(miner_public_id("a"), miner_public_id("b"));
         assert!(board.iter().all(|e| e.id != "a"));
-        assert_eq!(build_leaderboard(&miners, &live, 1).len(), 1);
+        assert_eq!(build_leaderboard(&miners, &live, &sparks, 1).len(), 1);
     }
 
     #[test]
