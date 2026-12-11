@@ -1416,7 +1416,8 @@ impl PoolCoordinator {
             .map(|m| {
                 let per_worker = self.ledger.worker_work_since(&m.address, start).unwrap_or_default();
                 let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
-                (m.address.clone(), sparkline_points(&sum_buckets(&all), start, now))
+                let from = series_start(&per_worker, start, now);
+                (m.address.clone(), sparkline_points(&sum_buckets(&all), from, now))
             })
             .collect();
         *self.sparkline_cache.lock().unwrap() = Some((now, map.clone()));
