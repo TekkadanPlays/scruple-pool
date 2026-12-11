@@ -89,7 +89,6 @@ pub struct WorkerSummaryDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaderboardEntryDto {
     pub rank: usize,
-    pub miner: String,
     pub blocks_found: u64,
     pub hashrate_hps: u64,
     pub best_difficulty: u64,
@@ -394,24 +393,18 @@ fn u256_to_f64(v: &U256) -> f64 {
 
 const LEADERBOARD_SIZE: usize = 10;
 
-type LeaderRow = (String, u64, u64, u64);
+type LeaderRow = (u64, u64, u64);
 
 fn build_leaderboard(
     miners: &[MinerAccount],
     live_hps: &HashMap<&str, u64>,
-    expose_addresses: bool,
     size: usize,
 ) -> LeaderboardDto {
     let rows: Vec<LeaderRow> = miners
         .iter()
         .map(|m| {
             let hps = live_hps.get(m.address.as_str()).copied().unwrap_or(0);
-            let name = if expose_addresses {
-                short_addr(&m.address)
-            } else {
-                String::new()
-            };
-            (name, m.blocks_found, hps, m.best_difficulty)
+            (m.blocks_found, hps, m.best_difficulty)
         })
         .collect();
     let rank = |key: fn(&LeaderRow) -> u64| -> Vec<LeaderboardEntryDto> {
@@ -423,17 +416,16 @@ fn build_leaderboard(
             .enumerate()
             .map(|(i, r)| LeaderboardEntryDto {
                 rank: i + 1,
-                miner: r.0.clone(),
-                blocks_found: r.1,
-                hashrate_hps: r.2,
-                best_difficulty: r.3,
+                blocks_found: r.0,
+                hashrate_hps: r.1,
+                best_difficulty: r.2,
             })
             .collect()
     };
     LeaderboardDto {
-        by_blocks: rank(|r| r.1),
-        by_hashrate: rank(|r| r.2),
-        by_best_share: rank(|r| r.3),
+        by_blocks: rank(|r| r.0),
+        by_hashrate: rank(|r| r.1),
+        by_best_share: rank(|r| r.2),
     }
 }
 
@@ -1526,12 +1518,7 @@ impl PoolCoordinator {
             let e = live_hps.entry(w.address.as_str()).or_insert(0);
             *e = e.saturating_add(w.reported_hps);
         }
-        let leaderboard = build_leaderboard(
-            &miners,
-            &live_hps,
-            self.config.expose_public_miners,
-            LEADERBOARD_SIZE,
-        );
+        let leaderboard = build_leaderboard(&miners, &live_hps, LEADERBOARD_SIZE);
 
         let top_miners = if self.config.expose_public_miners {
             let mut pub_miners = miners;
@@ -1775,7 +1762,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn leaderboard_ranks_each_category_independently_and_hides_names_by_default() {
+    fn leaderboard_ranks_each_category_independently() {
         let acct = |a: &str, blocks: u64, best: u64| MinerAccount {
             address: a.to_owned(),
             blocks_found: blocks,
@@ -1786,15 +1773,12 @@ mod tests {
         let mut live = HashMap::new();
         live.insert("c", 777u64);
         live.insert("a", 5u64);
-        let hidden = build_leaderboard(&miners, &live, false, 10);
-        assert_eq!(hidden.by_blocks.len(), 2);
-        assert_eq!(hidden.by_blocks[0].blocks_found, 5);
-        assert_eq!(hidden.by_hashrate[0].hashrate_hps, 777);
-        assert_eq!(hidden.by_best_share[0].best_difficulty, 900);
-        assert!(hidden.by_best_share.iter().all(|e| e.miner.is_empty()));
-        let shown = build_leaderboard(&miners, &live, true, 1);
-        assert_eq!(shown.by_best_share.len(), 1);
-        assert_eq!(shown.by_best_share[0].miner, "b");
+        let board = build_leaderboard(&miners, &live, 10);
+        assert_eq!(board.by_blocks.len(), 2);
+        assert_eq!(board.by_blocks[0].blocks_found, 5);
+        assert_eq!(board.by_hashrate[0].hashrate_hps, 777);
+        assert_eq!(board.by_best_share[0].best_difficulty, 900);
+        assert_eq!(build_leaderboard(&miners, &live, 1).by_best_share.len(), 1);
     }
 
     #[test]
