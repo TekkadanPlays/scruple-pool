@@ -91,6 +91,7 @@ pub struct LeaderboardEntryDto {
     pub id: String,
     pub blocks_found: u64,
     pub hashrate_hps: u64,
+    pub workers: usize,
     pub peak_hashrate_hps: u64,
     pub best_difficulty: u64,
     pub paid_grains: u64,
@@ -427,6 +428,7 @@ pub fn miner_public_id(address: &str) -> String {
 fn build_leaderboard(
     miners: &[MinerAccount],
     live_hps: &HashMap<&str, u64>,
+    live_workers: &HashMap<&str, usize>,
     sparklines: &HashMap<String, MinerSeries>,
     size: usize,
 ) -> Vec<LeaderboardEntryDto> {
@@ -439,6 +441,7 @@ fn build_leaderboard(
                 id: miner_public_id(&m.address),
                 blocks_found: m.blocks_found,
                 hashrate_hps: live,
+                workers: live_workers.get(m.address.as_str()).copied().unwrap_or(0),
                 peak_hashrate_hps: series.peak.max(live),
                 best_difficulty: m.best_difficulty,
                 paid_grains: m.paid_grains,
@@ -1572,12 +1575,25 @@ impl PoolCoordinator {
         });
 
         let mut live_hps: HashMap<&str, u64> = HashMap::new();
+        let mut live_names: HashMap<&str, HashSet<&str>> = HashMap::new();
         for w in &workers {
             let e = live_hps.entry(w.address.as_str()).or_insert(0);
             *e = e.saturating_add(w.reported_hps);
+            live_names
+                .entry(w.address.as_str())
+                .or_default()
+                .insert(w.worker_name.trim());
         }
+        let live_workers: HashMap<&str, usize> =
+            live_names.into_iter().map(|(a, n)| (a, n.len())).collect();
         let sparklines = self.miner_sparklines(&miners);
-        let leaderboard = build_leaderboard(&miners, &live_hps, &sparklines, LEADERBOARD_SIZE);
+        let leaderboard = build_leaderboard(
+            &miners,
+            &live_hps,
+            &live_workers,
+            &sparklines,
+            LEADERBOARD_SIZE,
+        );
 
         let top_miners = if self.config.expose_public_miners {
             let mut pub_miners = miners;
@@ -1837,7 +1853,11 @@ mod tests {
             "a".to_owned(),
             MinerSeries { points: vec![1, 2, 3], peak: 3 },
         );
-        let board = build_leaderboard(&miners, &live, &sparks, 10);
+        let mut live_workers = HashMap::new();
+        live_workers.insert("a", 2usize);
+        let board = build_leaderboard(&miners, &live, &live_workers, &sparks, 10);
+        assert_eq!(board[0].workers, 2);
+        assert_eq!(board[1].workers, 0);
         assert_eq!(board.len(), 3);
         assert_eq!(board[0].hashrate_7d, vec![1, 2, 3]);
         assert_eq!(board[0].peak_hashrate_hps, 3);
@@ -1850,7 +1870,7 @@ mod tests {
         assert_eq!(miner_public_id("a"), miner_public_id("a"));
         assert_ne!(miner_public_id("a"), miner_public_id("b"));
         assert!(board.iter().all(|e| e.id != "a"));
-        assert_eq!(build_leaderboard(&miners, &live, &sparks, 1).len(), 1);
+        assert_eq!(build_leaderboard(&miners, &live, &live_workers, &sparks, 1).len(), 1);
     }
 
     #[test]
