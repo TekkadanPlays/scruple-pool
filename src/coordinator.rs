@@ -226,7 +226,7 @@ pub struct PoolCoordinator {
     pub job_tx: broadcast::Sender<BroadcastWork>,
     pub started_at_unix: u64,
     rpc_cookie_cache: Mutex<Option<String>>,
-    sparkline_cache: Mutex<Option<(u64, HashMap<String, Vec<u64>>)>>,
+    sparkline_cache: Mutex<Option<(u64, HashMap<String, MinerSeries>)>>,
     inner: Mutex<CoordinatorInner>,
     verify_sem: Arc<Semaphore>,
     rx_engine: Arc<Mutex<RandomXEngine>>,
@@ -392,6 +392,21 @@ const MINER_ID_CHARS: usize = 8;
 const SPARKLINE_RANGE_SECS: u64 = 7 * 86_400;
 const SPARKLINE_POINTS: usize = 56;
 const SPARKLINE_CACHE_SECS: u64 = 300;
+const PEAK_WINDOW_SECS: u64 = 3600;
+
+#[derive(Debug, Clone, Default)]
+struct MinerSeries {
+    points: Vec<u64>,
+    peak: u64,
+}
+
+fn peak_rate(buckets: &[(u64, WorkBucket)], start: u64, now: u64) -> u64 {
+    aggregate_rates(buckets, start, now, PEAK_WINDOW_SECS)
+        .into_iter()
+        .map(|p| p.hps)
+        .max()
+        .unwrap_or(0)
+}
 
 fn sparkline_points(buckets: &[(u64, WorkBucket)], start: u64, now: u64) -> Vec<u64> {
     let window = aligned_window(now.saturating_sub(start), SPARKLINE_POINTS);
@@ -411,7 +426,7 @@ pub fn miner_public_id(address: &str) -> String {
 fn build_leaderboard(
     miners: &[MinerAccount],
     live_hps: &HashMap<&str, u64>,
-    sparklines: &HashMap<String, Vec<u64>>,
+    sparklines: &HashMap<String, MinerSeries>,
     size: usize,
 ) -> Vec<LeaderboardEntryDto> {
     let mut rows: Vec<LeaderboardEntryDto> = miners
@@ -423,9 +438,9 @@ fn build_leaderboard(
                 id: miner_public_id(&m.address),
                 blocks_found: m.blocks_found,
                 hashrate_hps: live,
-                peak_hashrate_hps: series.iter().copied().max().unwrap_or(0).max(live),
+                peak_hashrate_hps: series.peak.max(live),
                 best_difficulty: m.best_difficulty,
-                hashrate_7d: series,
+                hashrate_7d: series.points,
             }
         })
         .filter(|e| e.blocks_found > 0 || e.hashrate_hps > 0 || e.best_difficulty > 0)
@@ -1406,7 +1421,7 @@ impl PoolCoordinator {
         Ok(used)
     }
 
-    fn miner_sparklines(&self, miners: &[MinerAccount]) -> HashMap<String, Vec<u64>> {
+    fn miner_sparklines(&self, miners: &[MinerAccount]) -> HashMap<String, MinerSeries> {
         let now = now_unix_secs();
         {
             let cache = self.sparkline_cache.lock().unwrap();
@@ -1417,12 +1432,17 @@ impl PoolCoordinator {
             }
         }
         let start = now.saturating_sub(SPARKLINE_RANGE_SECS);
-        let map: HashMap<String, Vec<u64>> = miners
+        let map: HashMap<String, MinerSeries> = miners
             .iter()
             .map(|m| {
                 let per_worker = self.ledger.worker_work_since(&m.address, start).unwrap_or_default();
                 let all: Vec<Vec<(u64, WorkBucket)>> = per_worker.values().cloned().collect();
-                (m.address.clone(), sparkline_points(&sum_buckets(&all), start, now))
+                let merged = sum_buckets(&all);
+                let series = MinerSeries {
+                    points: sparkline_points(&merged, start, now),
+                    peak: peak_rate(&merged, start, now),
+                };
+                (m.address.clone(), series)
             })
             .collect();
         *self.sparkline_cache.lock().unwrap() = Some((now, map.clone()));
@@ -1810,7 +1830,10 @@ mod tests {
         let mut live = HashMap::new();
         live.insert("c", 777u64);
         let mut sparks = HashMap::new();
-        sparks.insert("a".to_owned(), vec![1u64, 2, 3]);
+        sparks.insert(
+            "a".to_owned(),
+            MinerSeries { points: vec![1, 2, 3], peak: 3 },
+        );
         let board = build_leaderboard(&miners, &live, &sparks, 10);
         assert_eq!(board.len(), 3);
         assert_eq!(board[0].hashrate_7d, vec![1, 2, 3]);
@@ -1835,6 +1858,19 @@ mod tests {
         assert!(points.len() >= SPARKLINE_POINTS - 1);
         assert!(points[..points.len() - 3].iter().all(|p| *p == 0));
         assert!(points.iter().any(|p| *p > 0));
+    }
+
+    #[test]
+    fn peak_uses_hourly_windows_not_the_coarse_sparkline_windows() {
+        let now = 1_000_000_000u64;
+        let start = now - SPARKLINE_RANGE_SECS;
+        let hour = history_bucket(now - 7200) / 3600 * 3600;
+        let buckets: Vec<(u64, WorkBucket)> = (0..12)
+            .map(|i| (hour + i * 300, WorkBucket { work: 300 * 50_000, accepted: 1, rejected: 0 }))
+            .collect();
+        assert_eq!(peak_rate(&buckets, start, now), 50_000);
+        let coarse = sparkline_points(&buckets, start, now);
+        assert!(coarse.iter().copied().max().unwrap() < 50_000);
     }
 
     #[test]
