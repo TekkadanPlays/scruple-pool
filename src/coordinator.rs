@@ -93,6 +93,7 @@ pub struct LeaderboardEntryDto {
     pub hashrate_hps: u64,
     pub peak_hashrate_hps: u64,
     pub best_difficulty: u64,
+    pub paid_grains: u64,
     pub hashrate_7d: Vec<u64>,
 }
 
@@ -440,6 +441,7 @@ fn build_leaderboard(
                 hashrate_hps: live,
                 peak_hashrate_hps: series.peak.max(live),
                 best_difficulty: m.best_difficulty,
+                paid_grains: m.paid_grains,
                 hashrate_7d: series.points,
             }
         })
@@ -1824,6 +1826,7 @@ mod tests {
             address: a.to_owned(),
             blocks_found: blocks,
             best_difficulty: best,
+            paid_grains: blocks * 100,
             ..MinerAccount::default()
         };
         let miners = vec![acct("a", 5, 10), acct("b", 1, 900), acct("c", 0, 0), acct("d", 0, 0)];
@@ -1838,6 +1841,7 @@ mod tests {
         assert_eq!(board.len(), 3);
         assert_eq!(board[0].hashrate_7d, vec![1, 2, 3]);
         assert_eq!(board[0].peak_hashrate_hps, 3);
+        assert_eq!(board[0].paid_grains, 500);
         assert_eq!(board[2].peak_hashrate_hps, 777);
         assert!(board[1].hashrate_7d.is_empty());
         assert_eq!(board[0].id, miner_public_id("a"));
