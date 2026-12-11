@@ -392,7 +392,7 @@ const MINER_ID_CHARS: usize = 8;
 const SPARKLINE_RANGE_SECS: u64 = 7 * 86_400;
 const SPARKLINE_POINTS: usize = 56;
 const SPARKLINE_CACHE_SECS: u64 = 300;
-const PEAK_WINDOW_SECS: u64 = 3600;
+const PEAK_WINDOW_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Default)]
 struct MinerSeries {
@@ -1861,11 +1861,11 @@ mod tests {
     }
 
     #[test]
-    fn peak_uses_hourly_windows_not_the_coarse_sparkline_windows() {
+    fn peak_uses_short_windows_not_the_coarse_sparkline_windows() {
         let now = 1_000_000_000u64;
         let start = now - SPARKLINE_RANGE_SECS;
-        let hour = history_bucket(now - 7200) / 3600 * 3600;
-        let buckets: Vec<(u64, WorkBucket)> = (0..12)
+        let hour = history_bucket(now - 7200) / 600 * 600;
+        let buckets: Vec<(u64, WorkBucket)> = (0..2)
             .map(|i| (hour + i * 300, WorkBucket { work: 300 * 50_000, accepted: 1, rejected: 0 }))
             .collect();
         assert_eq!(peak_rate(&buckets, start, now), 50_000);
