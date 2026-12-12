@@ -14,7 +14,7 @@ use scruple::wallet::{TxBuildPreview, Wallet};
 use crate::coordinator::{now_unix_secs, PoolCoordinator};
 use crate::ledger::{BlockStatus, PendingPayout};
 
-pub const MAX_RECIPIENTS_PER_TX: usize = 64;
+pub const MAX_RECIPIENTS_PER_TX: usize = MAX_STANDARD_TX_OUTPUTS - 1;
 pub const MAX_FEE_SHARE_DIVISOR: u64 = 20;
 
 /// Spread `fee` over the miners pro-rata to their pending balance. Nobody pays more than
@@ -875,5 +875,48 @@ mod tests {
         }
         // Only the 2 actual `build_and_sign_multi_recipient_tx` calls should advance the change index.
         assert_eq!(wallet.next_change_index, initial_change_idx + 4);
+    }
+
+    #[test]
+    fn preview_payout_fee_handles_full_max_recipients_batch_with_change() {
+        let (mut wallet, _) = Wallet::create_new();
+        let recv_h = wallet.keys[0].addr_hash().unwrap();
+        let usable = vec![(
+            OutPoint {
+                height: 1,
+                tx_index: 0,
+                out_index: 0,
+            },
+            Utxo {
+                txid: [0x55u8; 32],
+                output: Output::new_v1(recv_h, 200_000_000),
+                is_coinbase: true,
+            },
+        )];
+        let snap = WalletFeeSnapshot::from_wallet(&wallet).unwrap();
+        let recipients: Vec<(u8, Hash32, u64)> = (0..MAX_RECIPIENTS_PER_TX)
+            .map(|i| {
+                let mut h = [0x10u8; 32];
+                h[0] = (i as u8).wrapping_add(1);
+                h[1] = 0xAA;
+                (ADDR_VERSION_SQISIGN_L1, h, 1_000_000)
+            })
+            .collect();
+        assert_eq!(recipients.len(), 63);
+        let est_fee =
+            preview_payout_fee(&snap, &usable, &recipients, MIN_RELAY_FEE_PER_BYTE).unwrap();
+        let (tx, preview) = wallet
+            .build_and_sign_multi_recipient_tx(
+                &usable,
+                None,
+                &recipients,
+                MIN_RELAY_FEE_PER_BYTE,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(est_fee, preview.fee);
+        assert_eq!(tx.outputs.len(), MAX_STANDARD_TX_OUTPUTS);
+        assert!(preview.change_amount > DUST_FLOOR);
     }
 }

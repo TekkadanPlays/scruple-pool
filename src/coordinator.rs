@@ -198,7 +198,15 @@ pub struct PoolStatsResponse {
     pub randomx_epoch_progress_pct: f64,
     pub blocks_found: usize,
     pub blocks_confirmed: usize,
+    #[serde(default)]
+    pub immature_blocks: usize,
+    #[serde(default)]
+    pub immature_grains: u64,
     pub total_paid_grains: u64,
+    #[serde(default)]
+    pub total_pending_grains: u64,
+    #[serde(default)]
+    pub pending_miners_count: usize,
     pub top_miners: Vec<MinerAccount>,
     pub active_worker_list: Vec<WorkerSummaryDto>,
     #[serde(default)]
@@ -1678,9 +1686,38 @@ impl PoolCoordinator {
             .iter()
             .filter(|b| b.status == BlockStatus::Confirmed)
             .count();
+        let immature_blocks = blocks
+            .iter()
+            .filter(|b| b.status == BlockStatus::Immature && !b.settled)
+            .count();
+        let immature_grains: u64 = blocks
+            .iter()
+            .filter(|b| b.status == BlockStatus::Immature && !b.settled)
+            .map(|b| b.reward_grains)
+            .fold(0u64, u64::saturating_add);
 
         let mut miners = self.ledger.list_miners().unwrap_or_default();
-        let total_paid_grains: u64 = miners.iter().map(|m| m.paid_grains).sum();
+        let total_paid_grains: u64 = miners
+            .iter()
+            .map(|m| m.paid_grains)
+            .fold(0u64, u64::saturating_add);
+        let in_flight_pending_grains: u64 = self
+            .ledger
+            .list_pending_payouts()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|p| {
+                p.debits_and_payouts
+                    .into_iter()
+                    .map(|(_, _, paid_net)| paid_net)
+            })
+            .fold(0u64, u64::saturating_add);
+        let total_pending_grains: u64 = miners
+            .iter()
+            .map(|m| m.pending_grains)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(in_flight_pending_grains);
+        let pending_miners_count = miners.iter().filter(|m| m.pending_grains > 0).count();
         miners.sort_by(|a, b| {
             b.best_difficulty
                 .cmp(&a.best_difficulty)
@@ -1792,7 +1829,11 @@ impl PoolCoordinator {
             randomx_epoch_progress_pct,
             blocks_found: blocks.len(),
             blocks_confirmed,
+            immature_blocks,
+            immature_grains,
             total_paid_grains,
+            total_pending_grains,
+            pending_miners_count,
             top_miners,
             active_worker_list,
             client_agents,
@@ -2255,6 +2296,68 @@ mod tests {
         let st2 = coord2.stats_snapshot();
         assert!(st2.uptime_secs >= st.uptime_secs);
         assert_eq!(st2.hashrate_history.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_snapshot_reports_waiting_and_immature_balances() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_coord_pending_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = PoolConfig::try_parse_from(["scruple-pool", "--network", "mainnet"]).unwrap();
+        cfg.data_dir = dir.clone();
+        assert_eq!(cfg.min_payout_grains, 10_000_000);
+
+        let coord = PoolCoordinator::open(cfg).unwrap();
+        let addr_a = format_address_bech32m(Network::Mainnet, 1, &[0x11u8; 32]);
+        let addr_b = format_address_bech32m(Network::Mainnet, 1, &[0x22u8; 32]);
+
+        coord
+            .ledger
+            .record_accepted_share(&addr_a, "r1", "scruple", 300, 300, 1, 1000, 100)
+            .unwrap();
+        coord
+            .ledger
+            .record_accepted_share(&addr_b, "r2", "scruple", 700, 700, 1, 1001, 100)
+            .unwrap();
+        coord
+            .ledger
+            .record_found_block(
+                10,
+                "abcd10",
+                100_000_000,
+                &addr_a,
+                "r1",
+                1005,
+                100,
+                0,
+                1000,
+                1000,
+                0,
+            )
+            .unwrap();
+
+        let before = coord.stats_snapshot();
+        assert_eq!(before.immature_blocks, 1);
+        assert_eq!(before.immature_grains, 100_000_000);
+        assert_eq!(before.total_pending_grains, 0);
+        assert_eq!(before.pending_miners_count, 0);
+
+        coord
+            .ledger
+            .settle_confirmed_block(10, "abcd10", 0, None)
+            .unwrap();
+        let after = coord.stats_snapshot();
+        assert_eq!(after.immature_blocks, 0);
+        assert_eq!(after.immature_grains, 0);
+        assert_eq!(after.blocks_confirmed, 1);
+        assert_eq!(after.total_pending_grains, 100_000_000);
+        assert_eq!(after.pending_miners_count, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
