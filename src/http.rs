@@ -249,11 +249,7 @@ async fn handle_worker_socket(
 
     let worker_state = coord.register_worker(
         canon_addr.clone(),
-        if worker.trim().is_empty() {
-            "default".into()
-        } else {
-            worker.trim().to_owned()
-        },
+        crate::ledger::sanitize_worker_name(&worker),
         agent,
         reported_hps,
     );
@@ -290,11 +286,20 @@ async fn handle_worker_socket(
     }
 
     let mut job_rx = coord.job_tx.subscribe();
-    let mut keepalive = tokio::time::interval(Duration::from_secs(60));
+    let keepalive_period = coord.config.keepalive_interval();
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive_period,
+        keepalive_period,
+    );
+    let idle_limit = coord.config.worker_idle_timeout();
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
+                if last_rx.elapsed() > idle_limit {
+                    break;
+                }
                 if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
@@ -319,6 +324,7 @@ async fn handle_worker_socket(
             incoming = ws.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
+                        last_rx = tokio::time::Instant::now();
                         let Ok(cmsg) = serde_json::from_str::<PoolClientMsg>(&txt) else {
                             continue;
                         };
@@ -367,12 +373,15 @@ async fn handle_worker_socket(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
+                        last_rx = tokio::time::Instant::now();
                         if ws.send(Message::Pong(p)).await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_rx = tokio::time::Instant::now();
+                    }
                 }
             }
         }
@@ -455,6 +464,113 @@ mod tests {
         coord.release_conn_slot("203.0.113.10", true);
         assert!(coord.try_acquire_conn_slot("203.0.113.10", true).is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_masked_ws_text_frame(payload: &[u8]) -> Vec<u8> {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 8);
+        frame.push(0x81); // FIN + Text
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        frame
+    }
+
+    #[tokio::test]
+    async fn idle_worker_without_frames_is_disconnected_after_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_http_idle_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = PoolConfig::try_parse_from([
+            "scruple-pool",
+            "--network",
+            "devnet",
+            "--worker-idle-secs",
+            "1",
+        ])
+        .unwrap();
+        cfg.data_dir = dir.clone();
+
+        let coord = PoolCoordinator::open(cfg).unwrap();
+        let router = build_router(Arc::clone(&coord));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (wallet, _) = scruple::wallet::Wallet::create_new();
+        let h = wallet.keys[0].addr_hash().unwrap();
+        let miner_addr =
+            scruple::crypto::format_address_bech32m(scruple::params::Network::Devnet, 1, &h);
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut hdr_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut byte).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for WS upgrade");
+            hdr_buf.push(byte[0]);
+        }
+        let hdr_str = String::from_utf8_lossy(&hdr_buf);
+        assert!(hdr_str.contains("101 Switching Protocols"), "got {hdr_str}");
+
+        let hello = serde_json::to_vec(&PoolClientMsg::Hello {
+            protocol: PROTOCOL_VERSION.to_string(),
+            address: miner_addr,
+            worker: "idle-rig".into(),
+            agent: "test".into(),
+            reported_hps: 100,
+        })
+        .unwrap();
+        stream
+            .write_all(&build_masked_ws_text_frame(&hello))
+            .await
+            .unwrap();
+
+        let registered_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < registered_deadline {
+            if coord.stats_snapshot().active_workers == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(coord.stats_snapshot().active_workers, 1);
+
+        // Do not send any frames or Pong responses; keepalive ticks every 500ms and reaps > 1s.
+        let reaped_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < reaped_deadline {
+            if coord.stats_snapshot().active_workers == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(coord.stats_snapshot().active_workers, 0);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

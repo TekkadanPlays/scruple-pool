@@ -210,10 +210,22 @@ pub struct PoolStatsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTotalsDto {
+    pub worker_name: String,
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub accepted_work: u64,
+    pub last_share_at: u64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinerLookupResponse {
     pub found: bool,
     pub account: MinerAccount,
     pub active_workers: Vec<WorkerSummaryDto>,
+    #[serde(default)]
+    pub worker_totals: Vec<WorkerTotalsDto>,
     #[serde(default)]
     pub estimated_pplns_share_pct: f64,
     #[serde(default)]
@@ -916,6 +928,7 @@ impl PoolCoordinator {
         };
         let address = canonicalize_pool_address(&address, self.config.network)
             .unwrap_or_else(|_| address.trim().to_owned());
+        let worker_name = crate::ledger::sanitize_worker_name(&worker_name);
         let now = Instant::now();
         let w = ConnectedWorker {
             worker_id: worker_id.clone(),
@@ -1193,7 +1206,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1213,7 +1226,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1231,7 +1244,7 @@ impl PoolCoordinator {
                 drop(guard);
                 let acct = self
                     .ledger
-                    .record_rejected_share(&addr, now_secs)
+                    .record_rejected_share(&addr, &worker_snap.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1263,7 +1276,7 @@ impl PoolCoordinator {
             Ok(Err(e)) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1276,7 +1289,7 @@ impl PoolCoordinator {
             Err(e) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1293,7 +1306,7 @@ impl PoolCoordinator {
             Err(e) => {
                 let acct = self
                     .ledger
-                    .record_rejected_share(&worker.address, now_secs)
+                    .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                     .unwrap_or_default();
                 return ShareSubmitOutcome {
                     accepted: false,
@@ -1316,7 +1329,7 @@ impl PoolCoordinator {
                 _ => {
                     let acct = self
                         .ledger
-                        .record_rejected_share(&worker.address, now_secs)
+                        .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                         .unwrap_or_default();
                     return ShareSubmitOutcome {
                         accepted: false,
@@ -1330,7 +1343,7 @@ impl PoolCoordinator {
         } else {
             let acct = self
                 .ledger
-                .record_rejected_share(&worker.address, now_secs)
+                .record_rejected_share(&worker.address, &worker.worker_name, now_secs)
                 .unwrap_or_default();
             return ShareSubmitOutcome {
                 accepted: false,
@@ -1348,10 +1361,9 @@ impl PoolCoordinator {
             .and_then(|t| t.coinbase_height)
             .unwrap_or(0);
 
-        // 3. Persist valid share & adapt worker VarDiff.
-        let acct = self
-            .ledger
-            .record_accepted_share(
+        // 3. Persist valid share & adapt worker VarDiff (retry once; fail closed if persistence fails).
+        let record_share = || {
+            self.ledger.record_accepted_share(
                 &worker.address,
                 &worker.worker_name,
                 &worker.agent,
@@ -1361,7 +1373,23 @@ impl PoolCoordinator {
                 now_secs,
                 self.config.pplns_shares,
             )
-            .unwrap_or_default();
+        };
+        let acct = match record_share().or_else(|_| record_share()) {
+            Ok(acct) => acct,
+            Err(e) => {
+                eprintln!(
+                    "[pool] failed to record accepted share for {}: {e}",
+                    worker.address
+                );
+                return ShareSubmitOutcome {
+                    accepted: false,
+                    block_found: false,
+                    share_difficulty: worker.share_difficulty,
+                    account: MinerAccount::default(),
+                    reason: Some("share could not be recorded, retry".into()),
+                };
+            }
+        };
 
         let (next_diff, round_work_snap, sample_to_persist) = {
             let mut guard = self.inner.lock().unwrap();
@@ -1440,17 +1468,36 @@ impl PoolCoordinator {
                         .map(|o| o.amount)
                         .unwrap_or(BLOCK_REWARD);
 
-                    let _ = self.ledger.record_found_block(
-                        h_accepted,
-                        &bhash,
-                        reward,
-                        &worker.address,
-                        &worker.worker_name,
-                        now_secs,
-                        self.config.pplns_shares,
-                        round_work_snap,
-                        expected_work,
-                    );
+                    let window_work = self.config.pplns_window_work(expected_work);
+                    let mut recorded = false;
+                    for _ in 0..3 {
+                        match self.ledger.record_found_block(
+                            h_accepted,
+                            &bhash,
+                            reward,
+                            &worker.address,
+                            &worker.worker_name,
+                            now_secs,
+                            self.config.pplns_shares,
+                            window_work,
+                            round_work_snap,
+                            expected_work,
+                            self.config.fee_bps,
+                        ) {
+                            Ok(_) => {
+                                recorded = true;
+                                break;
+                            }
+                            Err(e) => eprintln!(
+                                "[pool] CRITICAL failed to record found block {bhash} at {h_accepted}: {e}"
+                            ),
+                        }
+                    }
+                    if !recorded {
+                        eprintln!(
+                            "[pool] CRITICAL block {bhash} at height {h_accepted} was accepted by the node but is NOT in the ledger; credit it manually"
+                        );
+                    }
                     {
                         let mut guard = self.inner.lock().unwrap();
                         guard.pool_round_shares = 0;
@@ -1760,6 +1807,7 @@ impl PoolCoordinator {
                 found: false,
                 account: MinerAccount::default(),
                 active_workers: Vec::new(),
+                worker_totals: Vec::new(),
                 estimated_pplns_share_pct: 0.0,
                 estimated_next_block_grains: 0,
             };
@@ -1801,9 +1849,16 @@ impl PoolCoordinator {
             (list, mh, ph)
         };
 
+        let window_work = {
+            let bits = self.inner.lock().unwrap().chain_target_bits;
+            let expected = work_from_bits(bits)
+                .map(|u| u256_to_f64(&u).round().clamp(1.0, u64::MAX as f64) as u64)
+                .unwrap_or(0);
+            self.config.pplns_window_work(expected)
+        };
         let (miner_w, total_w) = self
             .ledger
-            .current_pplns_share_for_address(&canon, self.config.pplns_shares)
+            .current_pplns_share_for_address(&canon, self.config.pplns_shares, window_work)
             .unwrap_or((0, 0));
         let share_frac = if total_w > 0 {
             (miner_w as f64) / (total_w as f64)
@@ -1824,10 +1879,36 @@ impl PoolCoordinator {
             .round()
             .clamp(0.0, distributable as f64) as u64;
 
+        let online_names: HashSet<String> = active_workers
+            .iter()
+            .map(|w| crate::ledger::sanitize_worker_name(&w.worker_name))
+            .collect();
+        let mut worker_totals: Vec<WorkerTotalsDto> = self
+            .ledger
+            .worker_stats_for(&canon)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, s)| WorkerTotalsDto {
+                online: online_names.contains(&name),
+                worker_name: name,
+                accepted_shares: s.accepted_shares,
+                rejected_shares: s.rejected_shares,
+                accepted_work: s.accepted_work,
+                last_share_at: s.last_share_at,
+            })
+            .collect();
+        worker_totals.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then(b.accepted_shares.cmp(&a.accepted_shares))
+                .then(a.worker_name.cmp(&b.worker_name))
+        });
+
         MinerLookupResponse {
-            found: found || !active_workers.is_empty(),
+            found: found || !active_workers.is_empty() || !worker_totals.is_empty(),
             account: acct,
             active_workers,
+            worker_totals,
             estimated_pplns_share_pct,
             estimated_next_block_grains,
         }
@@ -2115,6 +2196,10 @@ mod tests {
         assert_eq!(from_bech.account.accepted_shares, 1);
         assert_eq!(from_legacy.active_workers.len(), 1);
         assert_eq!(from_bech.active_workers.len(), 1);
+        assert_eq!(from_bech.worker_totals.len(), 1);
+        assert_eq!(from_bech.worker_totals[0].worker_name, "rig1");
+        assert_eq!(from_bech.worker_totals[0].accepted_shares, 1);
+        assert!(from_bech.worker_totals[0].online);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

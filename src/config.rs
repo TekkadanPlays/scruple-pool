@@ -55,9 +55,13 @@ pub struct PoolConfig {
     )]
     pub min_payout_grains: u64,
 
-    /// PPLNS lookback factor relative to recent share window (number of shares in round window)
-    #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 2_000)]
+    /// PPLNS hard cap on the number of recent shares examined when snapshotting a block
+    #[arg(long, env = "SCRUPLE_POOL_PPLNS_SHARES", default_value_t = 200_000)]
     pub pplns_shares: usize,
+
+    /// PPLNS window length as a multiple of the expected work of one network block (0 = share cap only)
+    #[arg(long, env = "SCRUPLE_POOL_PPLNS_WINDOW_FACTOR", default_value_t = 2)]
+    pub pplns_window_factor: u64,
 
     /// Starting share difficulty assigned to newly connected workers (also seeded from reported_hps when higher)
     #[arg(long, env = "SCRUPLE_POOL_INITIAL_SHARE_DIFF", default_value_t = 8_192)]
@@ -95,6 +99,10 @@ pub struct PoolConfig {
     #[arg(long, env = "SCRUPLE_POOL_PAYOUT_INTERVAL_SECS", default_value_t = 15)]
     pub payout_interval_secs: u64,
 
+    /// Disconnect WebSocket worker sessions after this many seconds without any received frame
+    #[arg(long, env = "SCRUPLE_POOL_WORKER_IDLE_SECS", default_value_t = 90)]
+    pub worker_idle_secs: u64,
+
     /// Wallet passphrase for `<data-dir>/pool-wallet.json` (prefer env `SCRUPLE_POOL_WALLET_PASSPHRASE` or unencrypted 0600 key inside private volume)
     #[arg(long, env = "SCRUPLE_POOL_WALLET_PASSPHRASE")]
     pub wallet_passphrase: Option<String>,
@@ -109,6 +117,19 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn pplns_window_work(&self, expected_block_work: u64) -> u64 {
+        expected_block_work.saturating_mul(self.pplns_window_factor)
+    }
+
+    pub fn worker_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.worker_idle_secs.max(1))
+    }
+
+    pub fn keepalive_interval(&self) -> Duration {
+        let idle = self.worker_idle_timeout();
+        (idle / 3).clamp(Duration::from_millis(500), Duration::from_secs(15))
+    }
+
     pub fn template_poll_interval(&self) -> Duration {
         Duration::from_millis(self.template_poll_ms.clamp(200, 10_000))
     }

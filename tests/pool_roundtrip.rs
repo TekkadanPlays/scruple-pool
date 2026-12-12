@@ -80,6 +80,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         fee_address_file: None,
         min_payout_grains: 10_000_000,
         pplns_shares: 100,
+        pplns_window_factor: 2,
         initial_share_diff: 8,
         min_share_diff: 1,
         target_share_secs: 5,
@@ -88,6 +89,7 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         trust_proxy_headers: false,
         template_poll_ms: 250,
         payout_interval_secs: 1,
+        worker_idle_secs: 90,
         wallet_passphrase: None,
         expose_public_miners: false,
     };
@@ -186,6 +188,8 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
 
     let full_lookup = coord.lookup_miner(&miner_addr);
     assert!(full_lookup.found);
+    assert!(!full_lookup.worker_totals.is_empty());
+    assert!(full_lookup.worker_totals[0].accepted_shares >= 3);
     let prefix_lookup = coord.lookup_miner(&miner_addr[..10]);
     assert!(!prefix_lookup.found);
 
