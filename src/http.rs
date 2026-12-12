@@ -1,15 +1,16 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use scruple::pool::{PoolClientMsg, PoolServerMsg, PROTOCOL_VERSION};
 use scruple::pow::{difficulty_to_target, effective_share_target};
+use serde::Deserialize;
 
 use crate::coordinator::{
     canonicalize_pool_address, now_unix_secs, BlockTemplateJob, PoolCoordinator,
@@ -23,10 +24,16 @@ pub fn build_router(coord: Arc<PoolCoordinator>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/ws/pool", get(ws_handler))
         .route("/api/v1/stats", get(stats_handler))
+        .route("/api/v1/history", get(history_handler))
         .route("/api/v1/blocks", get(blocks_handler))
         .route("/api/v1/payouts", get(payouts_handler))
         .route("/api/v1/miner/{address}", get(miner_handler))
         .with_state(coord)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LimitQuery {
+    limit: Option<usize>,
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -37,12 +44,24 @@ async fn stats_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoRe
     Json(coord.stats_snapshot())
 }
 
-async fn blocks_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
-    Json(coord.recent_blocks(50))
+async fn history_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
+    Json(coord.history_snapshot())
 }
 
-async fn payouts_handler(State(coord): State<Arc<PoolCoordinator>>) -> impl IntoResponse {
-    Json(coord.recent_payouts(50))
+async fn blocks_handler(
+    State(coord): State<Arc<PoolCoordinator>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    Json(coord.recent_blocks(limit))
+}
+
+async fn payouts_handler(
+    State(coord): State<Arc<PoolCoordinator>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    Json(coord.recent_payouts(limit))
 }
 
 async fn miner_handler(
@@ -52,22 +71,83 @@ async fn miner_handler(
     Json(coord.lookup_miner(address.trim()))
 }
 
+fn is_internal_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+                || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_internal_proxy_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Resolve the effective client IP and whether the per-IP connection limit should apply.
+///
+/// Only trusts forwarding headers when `trust_proxy_headers` is enabled AND the direct TCP peer
+/// is an internal/loopback proxy address (so direct attackers cannot spoof `X-Forwarded-For`).
+/// When an internal proxy (e.g. K3s ServiceLB SNAT) supplies only internal addresses in forwarding
+/// headers, returns `(peer_ip, false)` so all miners behind that SNAT hop aren't locked out by a
+/// single-IP limit while the global `--max-workers` cap remains enforced.
+pub fn resolve_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trust_proxy_headers: bool,
+) -> (String, bool) {
+    if !trust_proxy_headers || !is_internal_proxy_ip(peer_ip) {
+        return (peer_ip.to_string(), true);
+    }
+
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            for part in s.rsplit(',') {
+                if let Ok(cand) = part.trim().parse::<IpAddr>() {
+                    if !is_internal_proxy_ip(cand) {
+                        return (cand.to_string(), true);
+                    }
+                }
+            }
+        }
+    }
+
+    for hdr_name in ["x-real-ip", "cf-connecting-ip"] {
+        if let Some(s) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            if let Ok(cand) = s.trim().parse::<IpAddr>() {
+                if !is_internal_proxy_ip(cand) {
+                    return (cand.to_string(), true);
+                }
+            }
+        }
+    }
+
+    (peer_ip.to_string(), false)
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(coord): State<Arc<PoolCoordinator>>,
 ) -> impl IntoResponse {
-    let ip = addr.ip().to_string();
-    if !coord.try_acquire_ip_slot(&ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many pool connections from IP",
-        )
-            .into_response();
+    let (ip, enforce_per_ip) =
+        resolve_client_ip(addr.ip(), &headers, coord.config.trust_proxy_headers);
+    if let Err(reason) = coord.try_acquire_conn_slot(&ip, enforce_per_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, reason).into_response();
     }
     ws.max_message_size(MAX_WS_MSG_BYTES)
         .max_frame_size(MAX_WS_MSG_BYTES)
-        .on_upgrade(move |socket| handle_worker_socket(socket, coord, ip))
+        .on_upgrade(move |socket| handle_worker_socket(socket, coord, ip, enforce_per_ip))
 }
 
 fn job_to_server_msg(
@@ -101,14 +181,19 @@ async fn send_json(ws: &mut WebSocket, msg: &PoolServerMsg) -> bool {
     ws.send(Message::Text(txt.into())).await.is_ok()
 }
 
-async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip: String) {
-    struct IpGuard(Arc<PoolCoordinator>, String);
+async fn handle_worker_socket(
+    mut ws: WebSocket,
+    coord: Arc<PoolCoordinator>,
+    ip: String,
+    enforce_per_ip: bool,
+) {
+    struct IpGuard(Arc<PoolCoordinator>, String, bool);
     impl Drop for IpGuard {
         fn drop(&mut self) {
-            self.0.release_ip_slot(&self.1);
+            self.0.release_conn_slot(&self.1, self.2);
         }
     }
-    let _ip_guard = IpGuard(Arc::clone(&coord), ip);
+    let _ip_guard = IpGuard(Arc::clone(&coord), ip, enforce_per_ip);
 
     // Wait up to 10s for initial `Hello`.
     let hello = match tokio::time::timeout(Duration::from_secs(10), ws.recv()).await {
@@ -291,5 +376,85 @@ async fn handle_worker_socket(mut ws: WebSocket, coord: Arc<PoolCoordinator>, ip
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use clap::Parser;
+    use std::net::Ipv4Addr;
+
+    use crate::config::PoolConfig;
+
+    #[test]
+    fn resolve_client_ip_handles_proxy_headers_spoofing_and_internal_snat() {
+        let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 15));
+        let public_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+
+        // 1. Trusted proxy with X-Forwarded-For picks rightmost non-internal public IP.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.7, 10.42.0.1"),
+        );
+        assert_eq!(
+            resolve_client_ip(proxy_peer, &hdrs, true),
+            ("203.0.113.7".to_string(), true)
+        );
+
+        // 2. Spoofed X-Forwarded-For from a public peer is ignored.
+        assert_eq!(
+            resolve_client_ip(public_peer, &hdrs, true),
+            ("198.51.100.9".to_string(), true)
+        );
+
+        // 3. K3s ServiceLB SNAT (only internal IP visible): falls back without per-IP lockout.
+        let mut internal_only = HeaderMap::new();
+        internal_only.insert("x-forwarded-for", HeaderValue::from_static("10.42.1.9"));
+        assert_eq!(
+            resolve_client_ip(proxy_peer, &internal_only, true),
+            ("10.42.0.15".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn connection_slots_allow_snat_above_per_ip_cap_while_enforcing_max_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_http_slots_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = PoolConfig::try_parse_from(["scruple-pool", "--network", "mainnet"]).unwrap();
+        cfg.data_dir = dir.clone();
+        cfg.max_conns_per_ip = 2;
+        cfg.max_workers = 5;
+
+        let coord = PoolCoordinator::open(cfg).unwrap();
+
+        // Direct external IP is capped at 2.
+        assert!(coord.try_acquire_conn_slot("203.0.113.10", true).is_ok());
+        assert!(coord.try_acquire_conn_slot("203.0.113.10", true).is_ok());
+        assert_eq!(
+            coord.try_acquire_conn_slot("203.0.113.10", true),
+            Err("too many pool connections from IP")
+        );
+
+        // SNAT proxy fallback (`enforce_per_ip = false`) can still add 3 more up to `max_workers = 5`.
+        assert!(coord.try_acquire_conn_slot("10.42.0.15", false).is_ok());
+        assert!(coord.try_acquire_conn_slot("10.42.0.15", false).is_ok());
+        assert!(coord.try_acquire_conn_slot("10.42.0.15", false).is_ok());
+        assert_eq!(
+            coord.try_acquire_conn_slot("198.51.100.1", true),
+            Err("pool at maximum worker capacity")
+        );
+
+        coord.release_conn_slot("203.0.113.10", true);
+        assert!(coord.try_acquire_conn_slot("203.0.113.10", true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

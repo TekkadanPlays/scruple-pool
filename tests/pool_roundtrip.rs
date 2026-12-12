@@ -84,6 +84,8 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         min_share_diff: 1,
         target_share_secs: 5,
         max_conns_per_ip: 16,
+        max_workers: 256,
+        trust_proxy_headers: false,
         template_poll_ms: 250,
         payout_interval_secs: 1,
         wallet_passphrase: None,
@@ -140,7 +142,10 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(saw_client_agent, "expected active client_agents summary while mining");
+    assert!(
+        saw_client_agent,
+        "expected active client_agents summary while mining"
+    );
 
     stop.store(true, Ordering::SeqCst);
     let mine_stats = miner_thread.join().unwrap().unwrap();
@@ -175,7 +180,9 @@ async fn end_to_end_pool_mining_maturity_and_fee_batch_payout() {
 
     let pub_blocks = coord.recent_blocks(10);
     assert!(!pub_blocks.is_empty());
-    assert!(pub_blocks.iter().all(|b| b.finder_address.is_empty() && b.finder_worker.is_empty()));
+    assert!(pub_blocks
+        .iter()
+        .all(|b| b.finder_address.is_empty() && b.finder_worker.is_empty()));
 
     let full_lookup = coord.lookup_miner(&miner_addr);
     assert!(full_lookup.found);

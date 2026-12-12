@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Semaphore};
 
 use crate::config::PoolConfig;
-use crate::ledger::{BlockStatus, MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger};
+use crate::ledger::{
+    BlockStatus, HistoryPointRecord, MinerAccount, PayoutRecord, PoolBlockRecord, PoolLedger,
+};
 
 #[derive(Debug, Clone)]
 pub struct BlockTemplateJob {
@@ -103,6 +105,34 @@ pub struct HashratePointDto {
     pub timestamp: u64,
     pub hashrate_hps: u64,
     pub active_workers: usize,
+    #[serde(default)]
+    pub network_hashrate_hps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyPoolRollupDto {
+    pub day_unix: u64,
+    pub blocks_found: usize,
+    pub blocks_confirmed: usize,
+    pub paid_grains: u64,
+    pub avg_pool_hps: u64,
+    pub avg_net_hps: u64,
+    pub avg_effort_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolHistoryResponse {
+    pub pool_started_at: u64,
+    pub uptime_secs: u64,
+    pub session_uptime_secs: u64,
+    pub total_blocks_found: usize,
+    pub total_blocks_confirmed: usize,
+    pub total_paid_grains: u64,
+    pub avg_effort_pct: f64,
+    pub history_24h: Vec<HashratePointDto>,
+    pub history_7d: Vec<HashratePointDto>,
+    pub history_all: Vec<HashratePointDto>,
+    pub daily: Vec<DailyPoolRollupDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +153,10 @@ pub struct PoolStatsResponse {
     pub pool_hashrate_1h_hps: u64,
     #[serde(default)]
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub session_uptime_secs: u64,
+    #[serde(default)]
+    pub pool_started_at: u64,
     pub round_shares: u64,
     #[serde(default)]
     pub pool_round_shares: u64,
@@ -258,9 +292,13 @@ struct CoordinatorInner {
     pool_round_work: u64,
     workers: HashMap<String, ConnectedWorker>,
     ip_counts: HashMap<String, usize>,
+    total_ws_conns: usize,
     recent_shares: VecDeque<(u64, u64)>, // (timestamp_secs, difficulty)
     hashrate_history: VecDeque<HashratePointDto>,
     last_history_sample_secs: u64,
+    pool_created_at_unix: u64,
+    base_cumulative_uptime_secs: u64,
+    last_uptime_sync_unix: u64,
     network: NetworkPulseState,
 }
 
@@ -324,23 +362,146 @@ impl CoordinatorInner {
         (hps_10m, hps_1h)
     }
 
-    fn record_history_sample_if_due(&mut self, now_secs: u64) {
+    fn record_history_sample_if_due(
+        &mut self,
+        now_secs: u64,
+        target_block_time_secs: u64,
+    ) -> Option<HistoryPointRecord> {
         if self.last_history_sample_secs != 0
             && now_secs < self.last_history_sample_secs.saturating_add(60)
         {
-            return;
+            return None;
         }
+        let bucket_ts = (now_secs / 60) * 60;
         let (hps_10m, _) = self.compute_hashrates(now_secs);
-        self.hashrate_history.push_back(HashratePointDto {
-            timestamp: now_secs,
+        let net_diff_hashes = work_from_bits(self.chain_target_bits)
+            .map(|w| u256_to_f64(&w))
+            .unwrap_or(0.0);
+        let eff_net_hps = effective_network_hps(
+            self.network.network_hashrate_hps,
+            net_diff_hashes,
+            target_block_time_secs,
+        );
+        let workers = self.workers.len();
+        let dto = HashratePointDto {
+            timestamp: bucket_ts,
             hashrate_hps: hps_10m,
-            active_workers: self.workers.len(),
-        });
+            active_workers: workers,
+            network_hashrate_hps: eff_net_hps,
+        };
+        if self
+            .hashrate_history
+            .back()
+            .is_some_and(|b| b.timestamp == bucket_ts)
+        {
+            *self.hashrate_history.back_mut().unwrap() = dto;
+        } else {
+            self.hashrate_history.push_back(dto);
+        }
         while self.hashrate_history.len() > 1_440 {
             self.hashrate_history.pop_front();
         }
         self.last_history_sample_secs = now_secs;
+        Some(HistoryPointRecord {
+            timestamp: bucket_ts,
+            hashrate_hps: hps_10m,
+            active_workers: workers,
+            network_hashrate_hps: eff_net_hps,
+        })
     }
+
+    fn effective_uptime_secs(&self, now_secs: u64) -> u64 {
+        self.base_cumulative_uptime_secs
+            .saturating_add(now_secs.saturating_sub(self.last_uptime_sync_unix))
+    }
+}
+
+fn effective_network_hps(net_hps: u64, net_diff_hashes: f64, target_block_time_secs: u64) -> u64 {
+    if net_hps > 0 {
+        net_hps
+    } else if net_diff_hashes > 0.0 && target_block_time_secs > 0 {
+        (net_diff_hashes / (target_block_time_secs as f64))
+            .round()
+            .max(0.0) as u64
+    } else {
+        0
+    }
+}
+
+fn downsample_history_points(pts: Vec<HashratePointDto>, max_pts: usize) -> Vec<HashratePointDto> {
+    if max_pts == 0 || pts.len() <= max_pts {
+        return pts;
+    }
+    let n = pts.len();
+    let mut out = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let start = (i * n) / max_pts;
+        let end = (((i + 1) * n) / max_pts).max(start + 1).min(n);
+        let slice = &pts[start..end];
+        let count = u128::from(slice.len() as u64);
+        let sum_ts: u128 = slice.iter().map(|p| u128::from(p.timestamp)).sum();
+        let sum_hps: u128 = slice.iter().map(|p| u128::from(p.hashrate_hps)).sum();
+        let sum_net: u128 = slice
+            .iter()
+            .map(|p| u128::from(p.network_hashrate_hps))
+            .sum();
+        let max_w = slice.iter().map(|p| p.active_workers).max().unwrap_or(0);
+        out.push(HashratePointDto {
+            timestamp: (sum_ts / count) as u64,
+            hashrate_hps: (sum_hps / count) as u64,
+            active_workers: max_w,
+            network_hashrate_hps: (sum_net / count) as u64,
+        });
+    }
+    out
+}
+
+fn parse_seed_history_file(raw: &str) -> (Vec<HistoryPointRecord>, Option<u64>) {
+    #[derive(Deserialize)]
+    struct SeedStatsWrapper {
+        #[serde(default)]
+        uptime_secs: Option<u64>,
+        #[serde(default)]
+        network_hashrate_hps: Option<u64>,
+        #[serde(default)]
+        hashrate_history: Vec<HashratePointDto>,
+    }
+
+    if let Ok(arr) = serde_json::from_str::<Vec<HashratePointDto>>(raw) {
+        let recs = arr
+            .into_iter()
+            .filter(|p| p.timestamp > 0)
+            .map(|p| HistoryPointRecord {
+                timestamp: p.timestamp,
+                hashrate_hps: p.hashrate_hps,
+                active_workers: p.active_workers,
+                network_hashrate_hps: p.network_hashrate_hps,
+            })
+            .collect();
+        return (recs, None);
+    }
+
+    if let Ok(stats) = serde_json::from_str::<SeedStatsWrapper>(raw) {
+        let default_net = stats.network_hashrate_hps.unwrap_or(0);
+        let recs = stats
+            .hashrate_history
+            .into_iter()
+            .filter(|p| p.timestamp > 0)
+            .map(|p| HistoryPointRecord {
+                timestamp: p.timestamp,
+                hashrate_hps: p.hashrate_hps,
+                active_workers: p.active_workers,
+                network_hashrate_hps: if p.network_hashrate_hps > 0 {
+                    p.network_hashrate_hps
+                } else {
+                    default_net
+                },
+            })
+            .collect();
+        return (recs, stats.uptime_secs.filter(|&u| u > 0));
+    }
+
+    (Vec::new(), None)
 }
 
 fn u256_to_f64(v: &U256) -> f64 {
@@ -508,6 +669,59 @@ impl PoolCoordinator {
         let (pool_round_shares, pool_round_work) =
             ledger.work_since_timestamp(last_block_ts).unwrap_or((0, 0));
 
+        let now_secs = now_unix_secs();
+        let mut seed_uptime = None;
+        let seed_path = config.data_dir.join("seed-history.json");
+        if seed_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&seed_path) {
+                let (pts, up) = parse_seed_history_file(&raw);
+                seed_uptime = up;
+                if let Ok(cnt) = ledger.import_seed_history(&pts) {
+                    if cnt > 0 {
+                        eprintln!(
+                            "[pool] imported {cnt} historical point(s) from seed-history.json"
+                        );
+                    }
+                }
+            }
+            let imported_path = config.data_dir.join("seed-history.imported.json");
+            if fs::rename(&seed_path, &imported_path).is_err() {
+                let _ = fs::remove_file(&seed_path);
+            }
+        }
+
+        let uptime_snap = ledger
+            .backfill_and_recover_uptime(now_secs, params.target_block_time_secs, seed_uptime)
+            .unwrap_or(crate::ledger::UptimeSnapshot {
+                pool_created_at: now_secs,
+                cumulative_uptime_secs: seed_uptime.unwrap_or(0),
+            });
+
+        let mut preloaded = ledger
+            .load_history_1m_since(now_secs.saturating_sub(86_400))
+            .unwrap_or_default();
+        if preloaded.len() < 2 {
+            let h1_fallback = ledger
+                .load_history_1h_since(now_secs.saturating_sub(86_400))
+                .unwrap_or_default();
+            if h1_fallback.len() > preloaded.len() {
+                preloaded = h1_fallback;
+            }
+        }
+        let mut init_history: VecDeque<HashratePointDto> = preloaded
+            .into_iter()
+            .map(|p| HashratePointDto {
+                timestamp: p.timestamp,
+                hashrate_hps: p.hashrate_hps,
+                active_workers: p.active_workers,
+                network_hashrate_hps: p.network_hashrate_hps,
+            })
+            .collect();
+        while init_history.len() > 1_440 {
+            init_history.pop_front();
+        }
+        let last_sample_ts = init_history.back().map(|p| p.timestamp).unwrap_or(0);
+
         let (job_tx, _) = broadcast::channel(64);
         Ok(Arc::new(Self {
             config,
@@ -516,7 +730,7 @@ impl PoolCoordinator {
             pool_wallet: Arc::new(Mutex::new(wallet_state)),
             in_flight_outpoints: Arc::new(Mutex::new(HashSet::new())),
             job_tx,
-            started_at_unix: now_unix_secs(),
+            started_at_unix: now_secs,
             rpc_cookie_cache: Mutex::new(None),
             inner: Mutex::new(CoordinatorInner {
                 current_job: None,
@@ -528,9 +742,13 @@ impl PoolCoordinator {
                 pool_round_work,
                 workers: HashMap::new(),
                 ip_counts: HashMap::new(),
+                total_ws_conns: 0,
                 recent_shares: VecDeque::with_capacity(2048),
-                hashrate_history: VecDeque::with_capacity(256),
-                last_history_sample_secs: 0,
+                hashrate_history: init_history,
+                last_history_sample_secs: last_sample_ts,
+                pool_created_at_unix: uptime_snap.pool_created_at,
+                base_cumulative_uptime_secs: uptime_snap.cumulative_uptime_secs,
+                last_uptime_sync_unix: now_secs,
                 network: NetworkPulseState::default(),
             }),
             verify_sem: Arc::new(Semaphore::new(4)),
@@ -609,24 +827,64 @@ impl PoolCoordinator {
             .clone()
     }
 
-    pub fn try_acquire_ip_slot(&self, ip: &str) -> bool {
+    pub fn try_acquire_conn_slot(
+        &self,
+        ip: &str,
+        enforce_per_ip: bool,
+    ) -> Result<(), &'static str> {
         let mut guard = self.inner.lock().unwrap();
-        let cur = guard.ip_counts.get(ip).copied().unwrap_or(0);
-        if cur >= self.config.max_conns_per_ip.max(1) {
-            return false;
+        if guard.total_ws_conns >= self.config.max_workers.max(1) {
+            return Err("pool at maximum worker capacity");
         }
-        guard.ip_counts.insert(ip.to_owned(), cur + 1);
-        true
+        if enforce_per_ip {
+            let cur = guard.ip_counts.get(ip).copied().unwrap_or(0);
+            if cur >= self.config.max_conns_per_ip.max(1) {
+                return Err("too many pool connections from IP");
+            }
+            guard.ip_counts.insert(ip.to_owned(), cur + 1);
+        }
+        guard.total_ws_conns = guard.total_ws_conns.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn release_conn_slot(&self, ip: &str, enforce_per_ip: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.total_ws_conns = guard.total_ws_conns.saturating_sub(1);
+        if enforce_per_ip {
+            if let Some(c) = guard.ip_counts.get_mut(ip) {
+                if *c <= 1 {
+                    guard.ip_counts.remove(ip);
+                } else {
+                    *c -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn try_acquire_ip_slot(&self, ip: &str) -> bool {
+        self.try_acquire_conn_slot(ip, true).is_ok()
     }
 
     pub fn release_ip_slot(&self, ip: &str) {
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(c) = guard.ip_counts.get_mut(ip) {
-            if *c <= 1 {
-                guard.ip_counts.remove(ip);
-            } else {
-                *c -= 1;
-            }
+        self.release_conn_slot(ip, true);
+    }
+
+    fn persist_history_sample_outside_lock(
+        &self,
+        sample: Option<HistoryPointRecord>,
+        now_secs: u64,
+    ) {
+        let Some(rec) = sample else {
+            return;
+        };
+        if let Ok(up) = self
+            .ledger
+            .record_history_sample_and_heartbeat(&rec, now_secs)
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.pool_created_at_unix = up.pool_created_at;
+            guard.base_cumulative_uptime_secs = up.cumulative_uptime_secs;
+            guard.last_uptime_sync_unix = now_secs;
         }
     }
 
@@ -721,7 +979,8 @@ impl PoolCoordinator {
         let info: ChainInfo =
             serde_json::from_value(info_val).map_err(|e| format!("bad ChainInfo: {e}"))?;
 
-        let (prev_changed, stale_age, need_headers, need_mempool) = {
+        let now_secs = now_unix_secs();
+        let (prev_changed, stale_age, need_headers, need_mempool, sample_to_persist) = {
             let mut guard = self.inner.lock().unwrap();
             let reward_gr = if info.block_reward > 0 {
                 info.block_reward
@@ -736,7 +995,8 @@ impl PoolCoordinator {
             if info.mempool_len == 0 {
                 guard.network.mempool_median_fee_per_byte = 0.0;
             }
-            guard.record_history_sample_if_due(now_unix_secs());
+            let sample =
+                guard.record_history_sample_if_due(now_secs, self.params.target_block_time_secs);
 
             let (pc, sa) = match &guard.current_job {
                 None => (true, true),
@@ -755,8 +1015,9 @@ impl PoolCoordinator {
                         .network
                         .last_mempool_poll
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
-            (pc, sa, need_hdr, need_mp)
+            (pc, sa, need_hdr, need_mp, sample)
         };
+        self.persist_history_sample_outside_lock(sample_to_persist, now_secs);
 
         if need_headers {
             if let Ok(hdr_val) = self
@@ -1102,7 +1363,7 @@ impl PoolCoordinator {
             )
             .unwrap_or_default();
 
-        let (next_diff, round_work_snap) = {
+        let (next_diff, round_work_snap, sample_to_persist) = {
             let mut guard = self.inner.lock().unwrap();
             guard.round_shares = guard.round_shares.saturating_add(1);
             guard.pool_round_shares = guard.pool_round_shares.saturating_add(1);
@@ -1147,9 +1408,11 @@ impl PoolCoordinator {
             } else {
                 worker.share_difficulty
             };
-            guard.record_history_sample_if_due(now_secs);
-            (nd, guard.pool_round_work)
+            let sample =
+                guard.record_history_sample_if_due(now_secs, self.params.target_block_time_secs);
+            (nd, guard.pool_round_work, sample)
         };
+        self.persist_history_sample_outside_lock(sample_to_persist, now_secs);
 
         // 4. Did this share ALSO beat the full network block target? Submit immediately!
         let mut block_found = false;
@@ -1279,6 +1542,8 @@ impl PoolCoordinator {
             hps_10m,
             hps_1h,
             history,
+            uptime_secs,
+            pool_started_at,
             net_peers,
             net_mempool_txs,
             net_mempool_bytes,
@@ -1302,6 +1567,8 @@ impl PoolCoordinator {
                 h10,
                 h1h,
                 guard.hashrate_history.iter().cloned().collect::<Vec<_>>(),
+                guard.effective_uptime_secs(now_secs),
+                guard.pool_created_at_unix,
                 guard.network.connected_peers,
                 guard.network.mempool_txs,
                 guard.network.mempool_bytes,
@@ -1453,7 +1720,9 @@ impl PoolCoordinator {
             unique_miners_connected: unique_miners.len(),
             pool_hashrate_hps: hps_10m,
             pool_hashrate_1h_hps: hps_1h,
-            uptime_secs: now_secs.saturating_sub(self.started_at_unix),
+            uptime_secs,
+            session_uptime_secs: now_secs.saturating_sub(self.started_at_unix),
+            pool_started_at,
             round_shares,
             pool_round_shares,
             pool_round_work,
@@ -1595,6 +1864,205 @@ impl PoolCoordinator {
         }
         out
     }
+
+    pub fn history_snapshot(&self) -> PoolHistoryResponse {
+        let now_secs = now_unix_secs();
+        let cutoff_24h = now_secs.saturating_sub(86_400);
+        let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
+
+        let (pool_started_at, uptime_secs, mem_history) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.pool_created_at_unix,
+                guard.effective_uptime_secs(now_secs),
+                guard.hashrate_history.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        let disk_1m: Vec<HashratePointDto> = self
+            .ledger
+            .load_history_1m_since(cutoff_7d)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| HashratePointDto {
+                timestamp: p.timestamp,
+                hashrate_hps: p.hashrate_hps,
+                active_workers: p.active_workers,
+                network_hashrate_hps: p.network_hashrate_hps,
+            })
+            .collect();
+
+        let raw_1h: Vec<HashratePointDto> = self
+            .ledger
+            .load_history_1h_since(0)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| HashratePointDto {
+                timestamp: p.timestamp,
+                hashrate_hps: p.hashrate_hps,
+                active_workers: p.active_workers,
+                network_hashrate_hps: p.network_hashrate_hps,
+            })
+            .collect();
+
+        // Merge disk 1m + in-memory 1m tail for freshest window.
+        let mut merged_1m = disk_1m;
+        if let Some(last_ts) = merged_1m.last().map(|p| p.timestamp) {
+            for p in mem_history {
+                if p.timestamp > last_ts {
+                    merged_1m.push(p);
+                }
+            }
+        } else {
+            merged_1m = mem_history;
+        }
+
+        let mut h_24h: Vec<HashratePointDto> = merged_1m
+            .iter()
+            .filter(|p| p.timestamp >= cutoff_24h)
+            .cloned()
+            .collect();
+        if h_24h.len() < 2 {
+            let h1_24h: Vec<HashratePointDto> = raw_1h
+                .iter()
+                .filter(|p| p.timestamp >= cutoff_24h)
+                .cloned()
+                .collect();
+            if h1_24h.len() > h_24h.len() {
+                h_24h = h1_24h;
+            }
+        }
+
+        let earliest_1m = merged_1m.first().map(|p| p.timestamp).unwrap_or(u64::MAX);
+        let mut h_7d: Vec<HashratePointDto> = raw_1h
+            .iter()
+            .filter(|p| p.timestamp >= cutoff_7d && p.timestamp < earliest_1m)
+            .cloned()
+            .collect();
+        h_7d.extend(merged_1m.iter().cloned());
+
+        let mut h_all: Vec<HashratePointDto> = raw_1h
+            .iter()
+            .filter(|p| p.timestamp < earliest_1m)
+            .cloned()
+            .collect();
+        h_all.extend(merged_1m.iter().cloned());
+
+        let blocks = self.ledger.list_blocks().unwrap_or_default();
+        let total_blocks_found = blocks.len();
+        let total_blocks_confirmed = blocks
+            .iter()
+            .filter(|b| b.status == BlockStatus::Confirmed)
+            .count();
+
+        let payouts = self.ledger.list_all_payouts().unwrap_or_default();
+        let total_paid_grains: u64 = self
+            .ledger
+            .list_miners()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.paid_grains)
+            .sum();
+
+        let effort_vals: Vec<f64> = blocks
+            .iter()
+            .filter(|b| b.effort_pct.is_finite() && b.effort_pct > 0.0)
+            .map(|b| b.effort_pct)
+            .collect();
+        let avg_effort_pct = if effort_vals.is_empty() {
+            0.0
+        } else {
+            effort_vals.iter().sum::<f64>() / (effort_vals.len() as f64)
+        };
+
+        #[derive(Default)]
+        struct DayAcc {
+            blocks_found: usize,
+            blocks_confirmed: usize,
+            paid_grains: u64,
+            sum_pool_hps: u128,
+            sum_net_hps: u128,
+            hps_samples: u64,
+            sum_effort: f64,
+            effort_samples: usize,
+        }
+        let mut by_day: BTreeMap<u64, DayAcc> = BTreeMap::new();
+        for b in &blocks {
+            if b.timestamp == 0 {
+                continue;
+            }
+            let day = (b.timestamp / 86_400) * 86_400;
+            let acc = by_day.entry(day).or_default();
+            acc.blocks_found = acc.blocks_found.saturating_add(1);
+            if b.status == BlockStatus::Confirmed {
+                acc.blocks_confirmed = acc.blocks_confirmed.saturating_add(1);
+            }
+            if b.effort_pct.is_finite() && b.effort_pct > 0.0 {
+                acc.sum_effort += b.effort_pct;
+                acc.effort_samples = acc.effort_samples.saturating_add(1);
+            }
+        }
+        for py in &payouts {
+            if py.timestamp == 0 {
+                continue;
+            }
+            let day = (py.timestamp / 86_400) * 86_400;
+            let acc = by_day.entry(day).or_default();
+            acc.paid_grains = acc.paid_grains.saturating_add(py.total_grains);
+        }
+        for pt in &raw_1h {
+            if pt.timestamp == 0 {
+                continue;
+            }
+            let day = (pt.timestamp / 86_400) * 86_400;
+            let acc = by_day.entry(day).or_default();
+            acc.sum_pool_hps = acc.sum_pool_hps.saturating_add(u128::from(pt.hashrate_hps));
+            acc.sum_net_hps = acc
+                .sum_net_hps
+                .saturating_add(u128::from(pt.network_hashrate_hps));
+            acc.hps_samples = acc.hps_samples.saturating_add(1);
+        }
+
+        let daily: Vec<DailyPoolRollupDto> = by_day
+            .into_iter()
+            .map(|(day_unix, acc)| DailyPoolRollupDto {
+                day_unix,
+                blocks_found: acc.blocks_found,
+                blocks_confirmed: acc.blocks_confirmed,
+                paid_grains: acc.paid_grains,
+                avg_pool_hps: if acc.hps_samples > 0 {
+                    (acc.sum_pool_hps / u128::from(acc.hps_samples)).min(u128::from(u64::MAX))
+                        as u64
+                } else {
+                    0
+                },
+                avg_net_hps: if acc.hps_samples > 0 {
+                    (acc.sum_net_hps / u128::from(acc.hps_samples)).min(u128::from(u64::MAX)) as u64
+                } else {
+                    0
+                },
+                avg_effort_pct: if acc.effort_samples > 0 {
+                    acc.sum_effort / (acc.effort_samples as f64)
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+
+        PoolHistoryResponse {
+            pool_started_at,
+            uptime_secs,
+            session_uptime_secs: now_secs.saturating_sub(self.started_at_unix),
+            total_blocks_found,
+            total_blocks_confirmed,
+            total_paid_grains,
+            avg_effort_pct,
+            history_24h: downsample_history_points(h_24h, 360),
+            history_7d: downsample_history_points(h_7d, 360),
+            history_all: downsample_history_points(h_all, 360),
+            daily,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1647,6 +2115,61 @@ mod tests {
         assert_eq!(from_bech.account.accepted_shares, 1);
         assert_eq!(from_legacy.active_workers.len(), 1);
         assert_eq!(from_bech.active_workers.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_history_import_and_history_snapshot_daily_rollups() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_coord_seed_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = now_unix_secs();
+        let t1 = ((now - 7200) / 60) * 60;
+        let t2 = ((now - 3600) / 60) * 60;
+        let seed_json = serde_json::json!({
+            "uptime_secs": 273_973,
+            "network_hashrate_hps": 5_000_000,
+            "hashrate_history": [
+                { "timestamp": t1, "hashrate_hps": 200_000, "active_workers": 20 },
+                { "timestamp": t2, "hashrate_hps": 240_000, "active_workers": 25 }
+            ]
+        });
+        std::fs::write(
+            dir.join("seed-history.json"),
+            serde_json::to_vec(&seed_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = PoolConfig::try_parse_from(["scruple-pool", "--network", "mainnet"]).unwrap();
+        cfg.data_dir = dir.clone();
+
+        let coord = PoolCoordinator::open(cfg.clone()).unwrap();
+        assert!(!dir.join("seed-history.json").exists());
+        assert!(dir.join("seed-history.imported.json").exists());
+
+        let st = coord.stats_snapshot();
+        assert!(st.uptime_secs >= 273_973);
+        assert_eq!(st.hashrate_history.len(), 2);
+        assert_eq!(st.hashrate_history[0].hashrate_hps, 200_000);
+        assert_eq!(st.hashrate_history[1].network_hashrate_hps, 5_000_000);
+
+        let hist = coord.history_snapshot();
+        assert_eq!(hist.history_24h.len(), 2);
+        assert!(!hist.daily.is_empty());
+
+        drop(coord);
+        // Re-opening preserves uptime + history from pool.redb without seed-history.json.
+        let coord2 = PoolCoordinator::open(cfg).unwrap();
+        let st2 = coord2.stats_snapshot();
+        assert!(st2.uptime_secs >= st.uptime_secs);
+        assert_eq!(st2.hashrate_history.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

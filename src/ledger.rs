@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,9 +11,21 @@ const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks")
 const MINERS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("miners");
 const PAYOUTS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("payouts");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const HISTORY_1M_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("history_1m");
+const HISTORY_1H_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("history_1h");
 
 const META_NEXT_SHARE_SEQ: &str = "next_share_seq";
 const META_NEXT_PAYOUT_SEQ: &str = "next_payout_seq";
+const META_POOL_CREATED_AT: &str = "pool_created_at_unix";
+const META_CUMULATIVE_UPTIME_SECS: &str = "cumulative_uptime_secs";
+const META_LAST_HEARTBEAT_UNIX: &str = "last_heartbeat_unix";
+
+const HISTORY_1M_RETENTION_SECS: u64 = 7 * 86_400;
+const HISTORY_1M_MAX_POINTS: usize = 10_080;
+const HISTORY_1H_RETENTION_SECS: u64 = 365 * 86_400;
+const HISTORY_1H_MAX_POINTS: usize = 8_760;
+const BRIEF_RESTART_GAP_SECS: u64 = 900;
+const MAX_BACKFILL_GAP_HOURS: u64 = 720;
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -120,6 +132,42 @@ pub struct PayoutRecord {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPointRecord {
+    pub timestamp: u64,
+    pub hashrate_hps: u64,
+    pub active_workers: usize,
+    #[serde(default)]
+    pub network_hashrate_hps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyRollupRecord {
+    pub timestamp: u64,
+    pub sum_pool_hps: u128,
+    pub sum_net_hps: u128,
+    pub max_workers: usize,
+    pub samples: u64,
+}
+
+impl HourlyRollupRecord {
+    pub fn avg_pool_hps(&self) -> u64 {
+        let denom = u128::from(self.samples.max(1));
+        (self.sum_pool_hps / denom).min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn avg_net_hps(&self) -> u64 {
+        let denom = u128::from(self.samples.max(1));
+        (self.sum_net_hps / denom).min(u128::from(u64::MAX)) as u64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UptimeSnapshot {
+    pub pool_created_at: u64,
+    pub cumulative_uptime_secs: u64,
+}
+
 /// Crash-safe ACID `redb` accounting ledger for shares, found blocks, balances, and batch payouts.
 #[derive(Clone)]
 pub struct PoolLedger {
@@ -140,6 +188,8 @@ impl PoolLedger {
             let _ = tx.open_table(MINERS_TABLE)?;
             let _ = tx.open_table(PAYOUTS_TABLE)?;
             let _ = tx.open_table(META_TABLE)?;
+            let _ = tx.open_table(HISTORY_1M_TABLE)?;
+            let _ = tx.open_table(HISTORY_1H_TABLE)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -369,6 +419,397 @@ impl PoolLedger {
         for item in table.iter()?.rev().take(limit) {
             let (_, val) = item?;
             out.push(serde_json::from_slice(val.value())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_payouts(&self) -> Result<Vec<PayoutRecord>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(PAYOUTS_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (_, val) = item?;
+            out.push(serde_json::from_slice(val.value())?);
+        }
+        Ok(out)
+    }
+
+    pub fn import_seed_history(&self, points: &[HistoryPointRecord]) -> Result<usize, LedgerError> {
+        if points.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let mut imported = 0usize;
+        {
+            let mut h1m = tx.open_table(HISTORY_1M_TABLE)?;
+            let mut h1h = tx.open_table(HISTORY_1H_TABLE)?;
+            let mut new_hourly: BTreeMap<u64, HourlyRollupRecord> = BTreeMap::new();
+
+            for pt in points {
+                if pt.timestamp == 0 {
+                    continue;
+                }
+                let bucket_1m = (pt.timestamp / 60) * 60;
+                if h1m.get(bucket_1m)?.is_none() {
+                    let norm = HistoryPointRecord {
+                        timestamp: bucket_1m,
+                        hashrate_hps: pt.hashrate_hps,
+                        active_workers: pt.active_workers,
+                        network_hashrate_hps: pt.network_hashrate_hps,
+                    };
+                    let bytes = serde_json::to_vec(&norm)?;
+                    h1m.insert(bucket_1m, bytes.as_slice())?;
+                    imported = imported.saturating_add(1);
+                }
+
+                let bucket_1h = (bucket_1m / 3600) * 3600;
+                if h1h.get(bucket_1h)?.is_none() {
+                    let entry = new_hourly.entry(bucket_1h).or_insert(HourlyRollupRecord {
+                        timestamp: bucket_1h,
+                        sum_pool_hps: 0,
+                        sum_net_hps: 0,
+                        max_workers: 0,
+                        samples: 0,
+                    });
+                    entry.sum_pool_hps = entry
+                        .sum_pool_hps
+                        .saturating_add(u128::from(pt.hashrate_hps));
+                    entry.sum_net_hps = entry
+                        .sum_net_hps
+                        .saturating_add(u128::from(pt.network_hashrate_hps));
+                    entry.max_workers = entry.max_workers.max(pt.active_workers);
+                    entry.samples = entry.samples.saturating_add(1);
+                }
+            }
+
+            for (bucket_1h, rollup) in new_hourly {
+                let bytes = serde_json::to_vec(&rollup)?;
+                h1h.insert(bucket_1h, bytes.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(imported)
+    }
+
+    pub fn backfill_and_recover_uptime(
+        &self,
+        now_secs: u64,
+        target_block_time_secs: u64,
+        seed_uptime_secs: Option<u64>,
+    ) -> Result<UptimeSnapshot, LedgerError> {
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let snap;
+        {
+            let blocks_tbl = tx.open_table(BLOCKS_TABLE)?;
+            let payouts_tbl = tx.open_table(PAYOUTS_TABLE)?;
+            let shares_tbl = tx.open_table(SHARES_TABLE)?;
+            let h1m_tbl = tx.open_table(HISTORY_1M_TABLE)?;
+            let mut h1h_tbl = tx.open_table(HISTORY_1H_TABLE)?;
+            let mut meta = tx.open_table(META_TABLE)?;
+
+            let mut blocks = Vec::new();
+            for item in blocks_tbl.iter()? {
+                let (_, val) = item?;
+                let rec: PoolBlockRecord = serde_json::from_slice(val.value())?;
+                if rec.timestamp > 0 {
+                    blocks.push(rec);
+                }
+            }
+            blocks.sort_by_key(|b| (b.timestamp, b.height));
+
+            let mut candidates: Vec<u64> = Vec::new();
+            let b0_start = if let Some(b0) = blocks.first() {
+                let dt0 = if let Some(b1) = blocks.get(1) {
+                    if b1.timestamp > b0.timestamp && b1.round_work > 0 {
+                        let span = (b1.timestamp - b0.timestamp).max(60);
+                        let hps1 = (b1.round_work / span).max(1);
+                        (b0.round_work / hps1).clamp(300, 86_400)
+                    } else {
+                        3_600
+                    }
+                } else {
+                    3_600
+                };
+                let start = b0.timestamp.saturating_sub(dt0);
+                if start > 1_700_000_000 {
+                    candidates.push(start);
+                }
+                Some(start)
+            } else {
+                None
+            };
+
+            if let Some(res) = payouts_tbl.iter()?.next() {
+                let (_, val) = res?;
+                let p: PayoutRecord = serde_json::from_slice(val.value())?;
+                if p.timestamp > 1_700_000_000 {
+                    candidates.push(p.timestamp);
+                }
+            }
+            if let Some(res) = shares_tbl.iter()?.next() {
+                let (_, val) = res?;
+                let s: ShareRecord = serde_json::from_slice(val.value())?;
+                if s.timestamp > 1_700_000_000 {
+                    candidates.push(s.timestamp);
+                }
+            }
+            if let Some(res) = h1m_tbl.iter()?.next() {
+                let (k, _) = res?;
+                let ts = k.value();
+                if ts > 1_700_000_000 {
+                    candidates.push(ts);
+                }
+            }
+            if let Some(res) = h1h_tbl.iter()?.next() {
+                let (k, _) = res?;
+                let ts = k.value();
+                if ts > 1_700_000_000 {
+                    candidates.push(ts);
+                }
+            }
+
+            let discovered_birth = candidates.into_iter().min().unwrap_or(now_secs);
+            let existing_birth = meta.get(META_POOL_CREATED_AT)?.map(|v| v.value());
+            let pool_created_at = match existing_birth {
+                Some(eb) if eb > 0 && eb <= discovered_birth => eb,
+                _ => {
+                    meta.insert(META_POOL_CREATED_AT, discovered_birth)?;
+                    discovered_birth
+                }
+            };
+
+            // Backfill hourly pool & network hashrate rollups from consecutive found blocks.
+            if let Some(first_start) = b0_start {
+                for (idx, b) in blocks.iter().enumerate() {
+                    let prev_ts = if idx == 0 {
+                        first_start
+                    } else {
+                        blocks[idx - 1].timestamp
+                    };
+                    let dt = b.timestamp.saturating_sub(prev_ts).max(60);
+                    let work = if b.round_work > 0 {
+                        b.round_work
+                    } else {
+                        b.pplns_weights
+                            .values()
+                            .copied()
+                            .sum::<u128>()
+                            .min(u128::from(u64::MAX)) as u64
+                    };
+                    let pool_hps = work / dt;
+                    let net_hps = if b.expected_work > 0 {
+                        b.expected_work / target_block_time_secs.max(1)
+                    } else {
+                        0
+                    };
+                    let workers = b.pplns_weights.len().max(1);
+                    let end_h = (b.timestamp / 3600) * 3600;
+                    let start_h = ((prev_ts / 3600) * 3600)
+                        .max(end_h.saturating_sub((MAX_BACKFILL_GAP_HOURS - 1) * 3600));
+                    let mut h = start_h;
+                    while h <= end_h {
+                        if h1h_tbl.get(h)?.is_none() {
+                            let rec = HourlyRollupRecord {
+                                timestamp: h,
+                                sum_pool_hps: u128::from(pool_hps),
+                                sum_net_hps: u128::from(net_hps),
+                                max_workers: workers,
+                                samples: 1,
+                            };
+                            let bytes = serde_json::to_vec(&rec)?;
+                            h1h_tbl.insert(h, bytes.as_slice())?;
+                        }
+                        match h.checked_add(3600) {
+                            Some(next) => h = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            let existing_cum = meta.get(META_CUMULATIVE_UPTIME_SECS)?.map(|v| v.value());
+            let last_hb = meta
+                .get(META_LAST_HEARTBEAT_UNIX)?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            let cum = match existing_cum {
+                None => now_secs
+                    .saturating_sub(pool_created_at)
+                    .max(seed_uptime_secs.unwrap_or(0)),
+                Some(prev) => {
+                    if last_hb > 0
+                        && now_secs > last_hb
+                        && (now_secs - last_hb) <= BRIEF_RESTART_GAP_SECS
+                    {
+                        prev.saturating_add(now_secs - last_hb)
+                    } else {
+                        prev
+                    }
+                }
+            };
+            meta.insert(META_CUMULATIVE_UPTIME_SECS, cum)?;
+            meta.insert(META_LAST_HEARTBEAT_UNIX, now_secs)?;
+
+            snap = UptimeSnapshot {
+                pool_created_at,
+                cumulative_uptime_secs: cum,
+            };
+        }
+        tx.commit()?;
+        Ok(snap)
+    }
+
+    pub fn record_history_sample_and_heartbeat(
+        &self,
+        pt: &HistoryPointRecord,
+        now_secs: u64,
+    ) -> Result<UptimeSnapshot, LedgerError> {
+        let _guard = self.write_lock.lock().unwrap();
+        let tx = self.db.begin_write()?;
+        let snap;
+        {
+            let mut h1m = tx.open_table(HISTORY_1M_TABLE)?;
+            let mut h1h = tx.open_table(HISTORY_1H_TABLE)?;
+            let mut meta = tx.open_table(META_TABLE)?;
+
+            let ts_1m = (pt.timestamp.max(1) / 60) * 60;
+            let norm = HistoryPointRecord {
+                timestamp: ts_1m,
+                hashrate_hps: pt.hashrate_hps,
+                active_workers: pt.active_workers,
+                network_hashrate_hps: pt.network_hashrate_hps,
+            };
+            h1m.insert(ts_1m, serde_json::to_vec(&norm)?.as_slice())?;
+
+            let cutoff_1m = now_secs.saturating_sub(HISTORY_1M_RETENTION_SECS);
+            let stale_1m: Vec<u64> = h1m
+                .range(..cutoff_1m)?
+                .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                .collect();
+            for k in stale_1m {
+                let _ = h1m.remove(k)?;
+            }
+            let len_1m = h1m.len()? as usize;
+            if len_1m > HISTORY_1M_MAX_POINTS {
+                let excess = len_1m - HISTORY_1M_MAX_POINTS;
+                let extra: Vec<u64> = h1m
+                    .iter()?
+                    .take(excess)
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for k in extra {
+                    let _ = h1m.remove(k)?;
+                }
+            }
+
+            let ts_1h = (pt.timestamp.max(1) / 3600) * 3600;
+            let mut hourly = match h1h.get(ts_1h)? {
+                Some(v) => serde_json::from_slice::<HourlyRollupRecord>(v.value())?,
+                None => HourlyRollupRecord {
+                    timestamp: ts_1h,
+                    sum_pool_hps: 0,
+                    sum_net_hps: 0,
+                    max_workers: 0,
+                    samples: 0,
+                },
+            };
+            hourly.sum_pool_hps = hourly
+                .sum_pool_hps
+                .saturating_add(u128::from(pt.hashrate_hps));
+            hourly.sum_net_hps = hourly
+                .sum_net_hps
+                .saturating_add(u128::from(pt.network_hashrate_hps));
+            hourly.max_workers = hourly.max_workers.max(pt.active_workers);
+            hourly.samples = hourly.samples.saturating_add(1);
+            h1h.insert(ts_1h, serde_json::to_vec(&hourly)?.as_slice())?;
+
+            let cutoff_1h = now_secs.saturating_sub(HISTORY_1H_RETENTION_SECS);
+            let stale_1h: Vec<u64> = h1h
+                .range(..cutoff_1h)?
+                .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                .collect();
+            for k in stale_1h {
+                let _ = h1h.remove(k)?;
+            }
+            let len_1h = h1h.len()? as usize;
+            if len_1h > HISTORY_1H_MAX_POINTS {
+                let excess = len_1h - HISTORY_1H_MAX_POINTS;
+                let extra: Vec<u64> = h1h
+                    .iter()?
+                    .take(excess)
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for k in extra {
+                    let _ = h1h.remove(k)?;
+                }
+            }
+
+            let pool_created_at = meta
+                .get(META_POOL_CREATED_AT)?
+                .map(|v| v.value())
+                .unwrap_or(now_secs);
+            let prev_cum = meta
+                .get(META_CUMULATIVE_UPTIME_SECS)?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            let last_hb = meta
+                .get(META_LAST_HEARTBEAT_UNIX)?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            let cum = if now_secs > last_hb {
+                let delta = if last_hb > 0 && (now_secs - last_hb) <= BRIEF_RESTART_GAP_SECS {
+                    now_secs - last_hb
+                } else {
+                    60
+                };
+                prev_cum.saturating_add(delta)
+            } else {
+                prev_cum
+            };
+            meta.insert(META_CUMULATIVE_UPTIME_SECS, cum)?;
+            meta.insert(META_LAST_HEARTBEAT_UNIX, now_secs)?;
+
+            snap = UptimeSnapshot {
+                pool_created_at,
+                cumulative_uptime_secs: cum,
+            };
+        }
+        tx.commit()?;
+        Ok(snap)
+    }
+
+    pub fn load_history_1m_since(
+        &self,
+        cutoff_unix: u64,
+    ) -> Result<Vec<HistoryPointRecord>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(HISTORY_1M_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.range(cutoff_unix..)? {
+            let (_, val) = item?;
+            out.push(serde_json::from_slice(val.value())?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_history_1h_since(
+        &self,
+        cutoff_unix: u64,
+    ) -> Result<Vec<HistoryPointRecord>, LedgerError> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(HISTORY_1H_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.range(cutoff_unix..)? {
+            let (_, val) = item?;
+            let rec: HourlyRollupRecord = serde_json::from_slice(val.value())?;
+            out.push(HistoryPointRecord {
+                timestamp: rec.timestamp,
+                hashrate_hps: rec.avg_pool_hps(),
+                active_workers: rec.max_workers,
+                network_hashrate_hps: rec.avg_net_hps(),
+            });
         }
         Ok(out)
     }
@@ -813,6 +1254,89 @@ mod tests {
             ledger.migrate_legacy_addresses(Network::Mainnet).unwrap(),
             0
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfill_history_and_uptime_survives_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_pool_hist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ledger = PoolLedger::open(&dir.join("pool.redb")).unwrap();
+        let addr = "xsl1p0000000000000000000000000000000000000000000000000000";
+
+        let t0 = 1_796_780_000u64;
+        ledger
+            .record_accepted_share(addr, "r1", "scruple", 1000, 1000, 10, t0 + 100, 100)
+            .unwrap();
+        ledger
+            .record_found_block(
+                100,
+                "aa",
+                100_000_000,
+                addr,
+                "r1",
+                t0 + 7_200,
+                100,
+                720_000,
+                1_500_000,
+            )
+            .unwrap();
+        ledger
+            .record_found_block(
+                105,
+                "bb",
+                100_000_000,
+                addr,
+                "r1",
+                t0 + 14_400,
+                100,
+                1_440_000,
+                1_500_000,
+            )
+            .unwrap();
+
+        let snap1 = ledger
+            .backfill_and_recover_uptime(t0 + 21_600, 300, Some(1_000))
+            .unwrap();
+        assert!(snap1.pool_created_at <= t0 + 100);
+        assert!(snap1.cumulative_uptime_secs >= 21_500);
+
+        let h1h = ledger.load_history_1h_since(0).unwrap();
+        assert!(h1h.len() >= 2, "expected backfilled hourly points");
+        assert!(h1h
+            .iter()
+            .any(|p| p.hashrate_hps > 0 && p.network_hashrate_hps > 0));
+
+        // Simulate a heartbeat + brief 90s restart gap.
+        let snap2 = ledger
+            .record_history_sample_and_heartbeat(
+                &HistoryPointRecord {
+                    timestamp: t0 + 21_660,
+                    hashrate_hps: 123_456,
+                    active_workers: 5,
+                    network_hashrate_hps: 2_000_000,
+                },
+                t0 + 21_660,
+            )
+            .unwrap();
+        let snap3 = ledger
+            .backfill_and_recover_uptime(t0 + 21_750, 300, None)
+            .unwrap();
+        assert_eq!(
+            snap3.cumulative_uptime_secs,
+            snap2.cumulative_uptime_secs + 90
+        );
+
+        let h1m = ledger.load_history_1m_since(t0).unwrap();
+        assert_eq!(h1m.len(), 1);
+        assert_eq!(h1m[0].hashrate_hps, 123_456);
+        assert_eq!(h1m[0].network_hashrate_hps, 2_000_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

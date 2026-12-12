@@ -71,9 +71,21 @@ pub struct PoolConfig {
     #[arg(long, env = "SCRUPLE_POOL_TARGET_SHARE_SECS", default_value_t = 20)]
     pub target_share_secs: u64,
 
-    /// Maximum concurrent WebSocket connections allowed from a single source IP
-    #[arg(long, env = "SCRUPLE_POOL_MAX_CONNS_PER_IP", default_value_t = 32)]
+    /// Maximum concurrent WebSocket connections allowed from a single client IP
+    #[arg(long, env = "SCRUPLE_POOL_MAX_CONNS_PER_IP", default_value_t = 64)]
     pub max_conns_per_ip: usize,
+
+    /// Global maximum concurrent WebSocket worker sessions across the entire pool
+    #[arg(long, env = "SCRUPLE_POOL_MAX_WORKERS", default_value_t = 2_048)]
+    pub max_workers: usize,
+
+    /// Trust `X-Forwarded-For` / `X-Real-IP` headers when the TCP peer is loopback or private cluster space
+    #[arg(
+        long,
+        env = "SCRUPLE_POOL_TRUST_PROXY_HEADERS",
+        default_value_t = false
+    )]
+    pub trust_proxy_headers: bool,
 
     /// Template polling interval in milliseconds
     #[arg(long, env = "SCRUPLE_POOL_TEMPLATE_POLL_MS", default_value_t = 1500)]
