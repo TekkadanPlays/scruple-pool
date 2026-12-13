@@ -2,6 +2,13 @@
 
 Headless pure-Rust PPLNS mining pool coordinator for [Scruple (`XSL` / `℈`)](https://scruple.money), implementing the open `scruple-pool-v1` JSON-over-WebSocket protocol.
 
+> [!WARNING]
+> **Experimental Software & Operational Security (Use a VPN)**
+> - **`scruple-pool`**, **`scruple-stratum-bridge`**, and **[`xmrig-scruple`](https://github.com/TekkadanPlays/xmrig-scruple)** are **experimental, unaudited community software** provided as-is without warranty. Expect rapid iteration; bugs or protocol changes may cause rejected shares, disconnects, or service interruptions.
+> - **Use a VPN:** Both miners and operators should route mining traffic through a reputable **VPN** (or encrypted tunnel) to protect IP/location privacy.
+> - **Prefer TLS `wss://` over public networks:** Keep `scruple-stratum-bridge` bound to `127.0.0.1` (or a private VPN interface) forwarding to TLS `wss://.../ws` endpoints rather than exposing unencrypted TCP Stratum ports (`:3333`) to the public internet.
+> - **Isolate hot keys:** Store long-term Scruple holdings in separate cold/desktop wallets rather than on active pool servers or mining rigs.
+
 Any Scruple operator can run this standalone service alongside a local `scruple node` to host a public or private mining pool with zero web-framework lock-in.
 
 ## Features
@@ -59,16 +66,17 @@ GUI (`scruple-gui`): switch the Overview Miner toggle to **Pool Mining**, click 
 
 Stock Monero/RandomX `rx/0` XMRig and rental marketplaces cannot mine Scruple directly because Scruple's 85-byte header places its 8-byte nonce at byte offset `77` (not byte `39`) and evaluates PoW big-endian (`hash[0..8]`) instead of Monero's trailing little-endian `u64` (`hash[24..32]`).
 
-Using `xmrig-scruple` (`--algo=rx/scruple` or `--coin=scruple`):
+Using [`xmrig-scruple`](https://github.com/TekkadanPlays/xmrig-scruple) (`--algo=rx/scruple` or `--coin=scruple`):
 
-1. **Local TCP-to-WSS bridge** (connects `xmrig-scruple` to public `wss://.../ws` pools such as Mycelium Pool):
+1. **Local TCP-to-WSS bridge** (connects `xmrig-scruple` to public `wss://.../ws` pools such as Mycelium Pool over your VPN):
 
    ```bash
-   scruple-stratum-bridge \
+   cargo build --release --bin scruple-stratum-bridge
+   ./target/release/scruple-stratum-bridge \
      --pool wss://pool.mycelium.social/ws \
      --listen 127.0.0.1:3333
 
-   # Then point xmrig-scruple at the local bridge:
+   # Then point xmrig-scruple (https://github.com/TekkadanPlays/xmrig-scruple) at the local bridge:
    xmrig --algo=rx/scruple -o 127.0.0.1:3333 -u xsl1...rig1 -p x --donate-level=0
    ```
 
