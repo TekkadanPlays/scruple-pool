@@ -114,6 +114,10 @@ pub struct PoolConfig {
         default_value_t = false
     )]
     pub expose_public_miners: bool,
+
+    /// Optional TCP Stratum bind address for `rx/scruple` miners (e.g. `0.0.0.0:3333`)
+    #[arg(long, env = "SCRUPLE_POOL_STRATUM_LISTEN")]
+    pub stratum_listen: Option<String>,
 }
 
 impl PoolConfig {

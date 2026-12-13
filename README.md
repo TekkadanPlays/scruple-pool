@@ -54,3 +54,24 @@ scruple mine --pool wss://your-pool.example/ws --to xsl1... --threads 8 --full-m
 ```
 
 GUI (`scruple-gui`): switch the Overview Miner toggle to **Pool Mining**, click **+ Add Pool**, and paste your `wss://.../ws` endpoint.
+
+## Stratum TCP (`rx/scruple`) & `xmrig-scruple` Bridge
+
+Stock Monero/RandomX `rx/0` XMRig and rental marketplaces cannot mine Scruple directly because Scruple's 85-byte header places its 8-byte nonce at byte offset `77` (not byte `39`) and evaluates PoW big-endian (`hash[0..8]`) instead of Monero's trailing little-endian `u64` (`hash[24..32]`).
+
+Using `xmrig-scruple` (`--algo=rx/scruple` or `--coin=scruple`):
+
+1. **Local TCP-to-WSS bridge** (connects `xmrig-scruple` to public `wss://.../ws` pools such as Mycelium Pool):
+
+   ```bash
+   scruple-stratum-bridge \
+     --pool wss://pool.mycelium.social/ws \
+     --listen 127.0.0.1:3333
+
+   # Then point xmrig-scruple at the local bridge:
+   xmrig --algo=rx/scruple -o 127.0.0.1:3333 -u xsl1...rig1 -p x --donate-level=0
+   ```
+
+2. **Optional native TCP Stratum port** directly on `scruple-pool`:
+
+   Pass `--stratum-listen 0.0.0.0:3333` (or `SCRUPLE_POOL_STRATUM_LISTEN`) when running `scruple-pool` to accept `xmrig-scruple` workers directly without an intermediate WebSocket hop.

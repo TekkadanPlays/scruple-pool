@@ -60,7 +60,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let router = build_router(coord);
+    let router = build_router(Arc::clone(&coord));
+    if let Some(ref stratum_addr_raw) = config.stratum_listen {
+        let stratum_addr: SocketAddr = stratum_addr_raw.parse()?;
+        let stratum_listener = tokio::net::TcpListener::bind(stratum_addr).await?;
+        let local_stratum = stratum_listener.local_addr()?;
+        eprintln!("[scruple-pool] stratum (rx/scruple) listening on {local_stratum}");
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move {
+            if let Err(e) = scruple_pool::stratum::serve_stratum(stratum_listener, c).await {
+                eprintln!("[scruple-pool] stratum listener error: {e}");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     axum::serve(
         listener,
