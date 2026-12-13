@@ -286,6 +286,8 @@ async fn stratum_rejects_stock_rx0_and_mines_via_bridge_and_native_listener() {
                 pool_url: format!("ws://{http_addr}/ws"),
                 default_address: None,
                 max_clients: 32,
+                max_conns_per_ip: 16,
+                allow_insecure_ws: false,
             },
         )
         .await;
@@ -376,6 +378,8 @@ async fn live_xmrig_binary_mines_devnet_blocks_via_bridge() {
                 pool_url: format!("ws://{http_addr}/ws"),
                 default_address: None,
                 max_clients: 32,
+                max_conns_per_ip: 16,
+                allow_insecure_ws: false,
             },
         )
         .await;

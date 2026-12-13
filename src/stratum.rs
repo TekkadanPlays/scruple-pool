@@ -1,18 +1,24 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use scruple::crypto::{parse_address, Hash32};
-use scruple::pool::{validate_pool_url, PoolClientMsg, PoolServerMsg, PROTOCOL_VERSION};
-use scruple::pow::{difficulty_to_target, effective_share_target, U256};
+use scruple::codec::Decoder;
+use scruple::crypto::{parse_address, parse_address_with_network, Hash32};
+use scruple::params::Network;
+use scruple::pool::{
+    is_unencrypted_remote_pool_url, validate_pool_url, PoolClientMsg, PoolServerMsg,
+    PROTOCOL_VERSION,
+};
+use scruple::pow::{bits_to_target, difficulty_to_target, effective_share_target, U256};
 use scruple::types::BlockHeader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::coordinator::{canonicalize_pool_address, PoolCoordinator};
@@ -20,8 +26,11 @@ use crate::ledger::sanitize_worker_name;
 
 pub const STRATUM_ALGO: &str = "rx/scruple";
 pub const MAX_STRATUM_LINE_BYTES: usize = 16 * 1024;
+pub const MAX_UPSTREAM_WS_BYTES: usize = 64 * 1024;
+pub const MAX_PENDING_SUBMITS: usize = 256;
 pub const SAVED_JOBS_CAP: usize = 32;
 
+const MAX_RPC_ID_LEN: usize = 64;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -34,6 +43,8 @@ pub struct BridgeConfig {
     pub pool_url: String,
     pub default_address: Option<String>,
     pub max_clients: usize,
+    pub max_conns_per_ip: usize,
+    pub allow_insecure_ws: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,17 +311,72 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn sanitize_agent_str(raw: Option<&str>, fallback: &str) -> String {
+pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let filtered: String = raw
-        .unwrap_or(fallback)
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
         .collect();
     let trimmed = filtered.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else if max_chars == 1 {
+        trimmed.chars().take(1).collect()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn validate_bridge_pool_url(raw: &str, allow_insecure_ws: bool) -> Result<String, String> {
+    let url = validate_pool_url(raw)?;
+    if is_unencrypted_remote_pool_url(&url) && !allow_insecure_ws {
+        return Err(format!(
+            "refusing unencrypted ws:// connection to remote pool {url:?} (use wss:// or pass --allow-insecure-ws)"
+        ));
+    }
+    Ok(url)
+}
+
+fn parse_network_name(raw: &str) -> Option<Network> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mainnet" => Some(Network::Mainnet),
+        "testnet" => Some(Network::Testnet),
+        "devnet" => Some(Network::Devnet),
+        _ => None,
+    }
+}
+
+fn validate_rpc_id(id: &Value) -> Result<(), &'static str> {
+    match id {
+        Value::Null | Value::Number(_) => Ok(()),
+        Value::String(s) if s.len() <= MAX_RPC_ID_LEN => Ok(()),
+        _ => Err("JSON-RPC id must be null, number, or string <= 64 bytes"),
+    }
+}
+
+fn validate_submit_result_hex(raw: &str) -> Result<(), &'static str> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() != 64 || hex::decode(trimmed).is_err() {
+        return Err("submit `result` must be 64-char hex");
+    }
+    Ok(())
+}
+
+fn sanitize_agent_str(raw: Option<&str>, fallback: &str) -> String {
+    let cleaned = sanitize_untrusted_text(raw.unwrap_or(fallback), 48);
+    if cleaned.is_empty() {
         fallback.to_owned()
     } else {
-        trimmed.chars().take(48).collect()
+        cleaned
     }
 }
 
@@ -644,6 +710,10 @@ async fn handle_native_stratum_client(
                     let _ = send_rpc_error(&mut writer, Value::Null, -32700, "Parse error").await;
                     continue;
                 };
+                if let Err(msg) = validate_rpc_id(&req.id) {
+                    let _ = send_rpc_error(&mut writer, Value::Null, -32600, msg).await;
+                    continue;
+                }
                 match req.method.as_str() {
                     "submit" => {
                         let Ok(params) = serde_json::from_value::<SubmitParams>(req.params) else {
@@ -652,6 +722,12 @@ async fn handle_native_stratum_client(
                             }
                             continue;
                         };
+                        if let Err(msg) = validate_submit_result_hex(&params.result) {
+                            if send_rpc_error(&mut writer, req.id, -32602, msg).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         let Some(saved) = tracker.lookup(&params.job_id).cloned() else {
                             if send_rpc_error(&mut writer, req.id, -1, "stale or unknown job_id").await.is_err() {
                                 break;
@@ -760,34 +836,66 @@ impl UpstreamJobCache {
         else {
             return Ok(None);
         };
+        if job_id.is_empty()
+            || job_id.len() > 128
+            || !job_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err("upstream invalid job_id".into());
+        }
+        if *nonce_start > *nonce_end {
+            return Err(format!(
+                "upstream invalid nonce range {nonce_start}..={nonce_end}"
+            ));
+        }
+        if *share_difficulty == 0 {
+            return Err("upstream share_difficulty must be >= 1".into());
+        }
         let hdr_raw = hex::decode(header_hex.trim())
             .map_err(|e| format!("upstream invalid header_hex: {e}"))?;
         let header_bytes: [u8; BlockHeader::BYTE_LEN] = hdr_raw
             .try_into()
             .map_err(|_| "upstream header_hex must be 85 bytes".to_string())?;
-        let target_bits = match *network_target_bits {
-            Some(bits) => bits,
-            None => u32::from_le_bytes(header_bytes[73..77].try_into().unwrap()),
-        };
-        let eff_diff = (*share_difficulty).max(1);
-        let fallback = if !share_target_hex.trim().is_empty() {
+        let mut hdr_dec = Decoder::new(&header_bytes);
+        let header = BlockHeader::decode(&mut hdr_dec)
+            .map_err(|e| format!("upstream invalid header bytes: {e}"))?;
+        if let Some(bits) = *network_target_bits {
+            if bits != header.target_bits {
+                return Err(format!(
+                    "upstream network_target_bits 0x{bits:08x} mismatches header target_bits 0x{:08x}",
+                    header.target_bits
+                ));
+            }
+        }
+        let net_target = bits_to_target(header.target_bits)
+            .map_err(|e| format!("upstream invalid header target_bits: {e}"))?;
+        let seed_raw = hex::decode(seed_hash.trim())
+            .map_err(|e| format!("upstream invalid seed_hash: {e}"))?;
+        let seed_arr: Hash32 = seed_raw
+            .try_into()
+            .map_err(|_| "upstream seed_hash must be 32 bytes".to_string())?;
+        let seed_hex = hex::encode(seed_arr);
+
+        let eff_diff = *share_difficulty;
+        let normative = effective_share_target(eff_diff, header.target_bits)
+            .unwrap_or_else(|_| difficulty_to_target(eff_diff));
+        if !share_target_hex.trim().is_empty() {
             let t_raw = hex::decode(share_target_hex.trim())
                 .map_err(|e| format!("upstream invalid share_target_hex: {e}"))?;
             let arr: Hash32 = t_raw
                 .try_into()
                 .map_err(|_| "upstream share_target_hex must be 32 bytes".to_string())?;
-            U256::from_be_bytes(&arr)
-        } else {
-            effective_share_target(eff_diff, target_bits)
-                .unwrap_or_else(|_| difficulty_to_target(eff_diff))
-        };
+            let declared = U256::from_be_bytes(&arr).max(net_target);
+            if declared != normative {
+                return Err("upstream share_target_hex mismatches effective_share_target".into());
+            }
+        }
         Ok(Some(Self {
             pool_job_id: job_id.clone(),
             height: *height,
             header_bytes,
-            target_bits,
-            seed_hex: seed_hash.trim().to_owned(),
-            share_target_fallback: fallback,
+            target_bits: header.target_bits,
+            seed_hex,
+            share_target_fallback: normative,
             share_difficulty: eff_diff,
             nonce_start: *nonce_start,
             nonce_end: *nonce_end,
@@ -819,23 +927,85 @@ impl UpstreamJobCache {
     }
 }
 
+struct BridgeIpLimiter {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+    max_per_ip: usize,
+}
+
+impl BridgeIpLimiter {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            max_per_ip: max_per_ip.max(1),
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> bool {
+        let mut guard = self.counts.lock().unwrap();
+        let cur = guard.get(&ip).copied().unwrap_or(0);
+        if cur >= self.max_per_ip {
+            return false;
+        }
+        guard.insert(ip, cur + 1);
+        true
+    }
+
+    fn release(&self, ip: IpAddr) {
+        let mut guard = self.counts.lock().unwrap();
+        if let Some(c) = guard.get_mut(&ip) {
+            if *c <= 1 {
+                guard.remove(&ip);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
+
 pub async fn run_stratum_bridge(listener: TcpListener, cfg: BridgeConfig) -> std::io::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let pool_url = validate_pool_url(&cfg.pool_url)
+    let pool_url = validate_bridge_pool_url(&cfg.pool_url, cfg.allow_insecure_ws)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    if is_unencrypted_remote_pool_url(&pool_url) {
+        eprintln!(
+            "[scruple-stratum-bridge] WARN: connecting to remote pool over unencrypted ws:// ({pool_url}); a network attacker could swap templates or hijack payouts — prefer wss://"
+        );
+    }
     let cfg = Arc::new(BridgeConfig { pool_url, ..cfg });
     let sem = Arc::new(Semaphore::new(cfg.max_clients.max(1)));
+    let ip_limiter = Arc::new(BridgeIpLimiter::new(cfg.max_conns_per_ip));
 
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let peer_ip = peer.ip();
+        if !ip_limiter.try_acquire(peer_ip) {
+            let (_, mut w) = stream.into_split();
+            let _ = send_rpc_error(
+                &mut w,
+                Value::Null,
+                -1,
+                "too many bridge connections from IP",
+            )
+            .await;
+            continue;
+        }
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            ip_limiter.release(peer_ip);
             let (_, mut w) = stream.into_split();
             let _ =
                 send_rpc_error(&mut w, Value::Null, -1, "bridge at maximum client capacity").await;
             continue;
         };
         let cfg_c = Arc::clone(&cfg);
+        let lim_c = Arc::clone(&ip_limiter);
         tokio::spawn(async move {
+            struct IpGuard(Arc<BridgeIpLimiter>, IpAddr);
+            impl Drop for IpGuard {
+                fn drop(&mut self) {
+                    self.0.release(self.1);
+                }
+            }
+            let _ip_guard = IpGuard(lim_c, peer_ip);
             let _permit = permit;
             handle_bridge_client(stream, cfg_c).await;
         });
@@ -863,9 +1033,21 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
         return;
     };
 
+    let (expected_net, _, _) = match parse_address_with_network(&handshake.address) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let msg = format!("invalid Scruple payout address: {e}");
+            let _ = send_rpc_error(&mut writer, handshake.rpc_id, -1, &msg).await;
+            return;
+        }
+    };
+
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_UPSTREAM_WS_BYTES))
+        .max_frame_size(Some(MAX_UPSTREAM_WS_BYTES));
     let ws_conn = tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(&cfg.pool_url),
+        tokio_tungstenite::connect_async_with_config(&cfg.pool_url, Some(ws_cfg), true),
     )
     .await;
     let ws_stream = match ws_conn {
@@ -948,9 +1130,54 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                     continue;
                 };
                 match smsg {
-                    PoolServerMsg::Welcome { worker_id, .. } => {
-                        if !worker_id.trim().is_empty() {
-                            session_id = worker_id;
+                    PoolServerMsg::Welcome {
+                        protocol,
+                        network,
+                        worker_id,
+                        ..
+                    } => {
+                        if protocol != PROTOCOL_VERSION {
+                            let msg = format!(
+                                "upstream unsupported protocol: {}",
+                                sanitize_untrusted_text(&protocol, 32)
+                            );
+                            let _ = send_rpc_error(&mut writer, handshake.rpc_id, -1, &msg).await;
+                            return;
+                        }
+                        if !network.trim().is_empty() {
+                            match parse_network_name(&network) {
+                                Some(pool_net) => {
+                                    if let Some(exp) = expected_net {
+                                        if pool_net != exp {
+                                            let msg = format!(
+                                                "network mismatch: pool is on {:?}, payout address is for {:?}",
+                                                pool_net, exp
+                                            );
+                                            let _ = send_rpc_error(
+                                                &mut writer,
+                                                handshake.rpc_id,
+                                                -1,
+                                                &msg,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let msg = format!(
+                                        "upstream reported unrecognized network `{}`",
+                                        sanitize_untrusted_text(&network, 24)
+                                    );
+                                    let _ = send_rpc_error(&mut writer, handshake.rpc_id, -1, &msg)
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        let wid = sanitize_untrusted_text(&worker_id, 48);
+                        if !wid.is_empty() {
+                            session_id = wid;
                         }
                     }
                     msg @ PoolServerMsg::Job { .. } => match UpstreamJobCache::from_ws_msg(&msg) {
@@ -962,7 +1189,8 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                         }
                     },
                     PoolServerMsg::Error { message, .. } => {
-                        let _ = send_rpc_error(&mut writer, handshake.rpc_id, -1, &message).await;
+                        let clean = sanitize_untrusted_text(&message, 160);
+                        let _ = send_rpc_error(&mut writer, handshake.rpc_id, -1, &clean).await;
                         return;
                     }
                     _ => {}
@@ -1078,7 +1306,11 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                                             break;
                                         }
                                     } else {
-                                        let msg = reason.unwrap_or_else(|| "share rejected".into());
+                                        let msg = reason
+                                            .as_deref()
+                                            .map(|r| sanitize_untrusted_text(r, 120))
+                                            .filter(|r| !r.is_empty())
+                                            .unwrap_or_else(|| "share rejected".into());
                                         if send_rpc_error(&mut writer, rpc_id, -1, &msg).await.is_err() {
                                             break;
                                         }
@@ -1097,7 +1329,11 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                                 }
                             }
                             PoolServerMsg::Error { code, message } => {
-                                eprintln!("[scruple-stratum-bridge] upstream error ({code}): {message}");
+                                eprintln!(
+                                    "[scruple-stratum-bridge] upstream error ({}): {}",
+                                    sanitize_untrusted_text(&code, 32),
+                                    sanitize_untrusted_text(&message, 160)
+                                );
                                 break;
                             }
                             PoolServerMsg::Welcome { .. } | PoolServerMsg::Pong { .. } => {}
@@ -1124,6 +1360,10 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                     let _ = send_rpc_error(&mut writer, Value::Null, -32700, "Parse error").await;
                     continue;
                 };
+                if let Err(msg) = validate_rpc_id(&req.id) {
+                    let _ = send_rpc_error(&mut writer, Value::Null, -32600, msg).await;
+                    continue;
+                }
                 match req.method.as_str() {
                     "submit" => {
                         let Ok(params) = serde_json::from_value::<SubmitParams>(req.params) else {
@@ -1132,6 +1372,26 @@ async fn handle_bridge_client(stream: TcpStream, cfg: Arc<BridgeConfig>) {
                             }
                             continue;
                         };
+                        if let Err(msg) = validate_submit_result_hex(&params.result) {
+                            if send_rpc_error(&mut writer, req.id, -32602, msg).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if pending_submits.len() >= MAX_PENDING_SUBMITS {
+                            if send_rpc_error(
+                                &mut writer,
+                                req.id,
+                                -1,
+                                "upstream share queue full; retry shortly",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         let Some(saved) = tracker.lookup(&params.job_id).cloned() else {
                             if send_rpc_error(&mut writer, req.id, -1, "stale or unknown job_id").await.is_err() {
                                 break;
@@ -1294,5 +1554,86 @@ mod tests {
         let recovered_top64 = u64::from_le_bytes(decoded);
         let expected_top64 = u64::from_be_bytes(target.to_be_bytes()[0..8].try_into().unwrap());
         assert_eq!(recovered_top64, expected_top64);
+    }
+
+    #[test]
+    fn bridge_url_tls_policy_and_untrusted_text_sanitization() {
+        assert!(validate_bridge_pool_url("ws://pool.example.com/ws", false).is_err());
+        assert!(validate_bridge_pool_url("ws://pool.example.com/ws", true).is_ok());
+        assert!(validate_bridge_pool_url("ws://127.0.0.1:8334/ws", false).is_ok());
+        assert!(validate_bridge_pool_url("wss://pool.example.com/ws", false).is_ok());
+
+        let dirty = "\x1b[31mbad\u{202E}pool\x07\nname";
+        assert_eq!(sanitize_untrusted_text(dirty, 32), "[31mbadpoolname");
+    }
+
+    #[test]
+    fn upstream_job_cache_rejects_malformed_jobs() {
+        let hdr = BlockHeader {
+            version: 1,
+            prev_hash: [0x11; 32],
+            merkle_root: [0x22; 32],
+            timestamp: 1_700_000_000,
+            target_bits: 0x200f_ffff,
+            nonce: 0,
+        };
+        let valid_header_hex = hex::encode(hdr.to_bytes());
+        let valid_seed = hex::encode([0xAAu8; 32]);
+
+        let bad_seed = PoolServerMsg::Job {
+            job_id: "j1".into(),
+            height: 1,
+            header_hex: valid_header_hex.clone(),
+            seed_hash: "deadbeef".into(),
+            network_target_bits: Some(hdr.target_bits),
+            share_target_hex: String::new(),
+            share_difficulty: 4,
+            nonce_start: 1 << 40,
+            nonce_end: (1 << 40) | 0xFFFF_FFFF,
+            clean_jobs: true,
+        };
+        assert!(UpstreamJobCache::from_ws_msg(&bad_seed).is_err());
+
+        let bad_bits = PoolServerMsg::Job {
+            job_id: "j1".into(),
+            height: 1,
+            header_hex: valid_header_hex.clone(),
+            seed_hash: valid_seed.clone(),
+            network_target_bits: Some(hdr.target_bits ^ 1),
+            share_target_hex: String::new(),
+            share_difficulty: 4,
+            nonce_start: 1 << 40,
+            nonce_end: (1 << 40) | 0xFFFF_FFFF,
+            clean_jobs: true,
+        };
+        assert!(UpstreamJobCache::from_ws_msg(&bad_bits).is_err());
+
+        let bad_nonce_slice = PoolServerMsg::Job {
+            job_id: "j1".into(),
+            height: 1,
+            header_hex: valid_header_hex.clone(),
+            seed_hash: valid_seed.clone(),
+            network_target_bits: Some(hdr.target_bits),
+            share_target_hex: String::new(),
+            share_difficulty: 4,
+            nonce_start: 20,
+            nonce_end: 10,
+            clean_jobs: true,
+        };
+        assert!(UpstreamJobCache::from_ws_msg(&bad_nonce_slice).is_err());
+
+        let bad_job_id = PoolServerMsg::Job {
+            job_id: "bad\njob".into(),
+            height: 1,
+            header_hex: valid_header_hex,
+            seed_hash: valid_seed,
+            network_target_bits: Some(hdr.target_bits),
+            share_target_hex: String::new(),
+            share_difficulty: 4,
+            nonce_start: 1 << 40,
+            nonce_end: (1 << 40) | 0xFFFF_FFFF,
+            clean_jobs: true,
+        };
+        assert!(UpstreamJobCache::from_ws_msg(&bad_job_id).is_err());
     }
 }

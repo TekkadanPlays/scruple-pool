@@ -68,12 +68,12 @@ Stock Monero/RandomX `rx/0` XMRig and rental marketplaces cannot mine Scruple di
 
 Using [`xmrig-scruple`](https://github.com/TekkadanPlays/xmrig-scruple) (`--algo=rx/scruple` or `--coin=scruple`):
 
-1. **Local TCP-to-WSS bridge** (connects `xmrig-scruple` to public `wss://.../ws` pools such as Mycelium Pool over your VPN):
+1. **Local TCP-to-WSS bridge** (connects `xmrig-scruple` to any public `wss://.../ws` Scruple pool over your VPN):
 
    ```bash
    cargo build --release --bin scruple-stratum-bridge
    ./target/release/scruple-stratum-bridge \
-     --pool wss://pool.mycelium.social/ws \
+     --pool wss://your-pool.example/ws \
      --listen 127.0.0.1:3333
 
    # Then point xmrig-scruple (https://github.com/TekkadanPlays/xmrig-scruple) at the local bridge:
