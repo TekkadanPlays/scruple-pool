@@ -27,7 +27,7 @@ jobs:
           cat << 'PATCH' >> Cargo.toml
 
           [patch."https://github.com/TekkadanPlays/scruple.git"]
-          scruple = { git = "https://github.com", branch = "master" }
+          scruple = { git = "https://github.com/scruple-money/scruple", branch = "master" }
           PATCH
       - name: Build release binaries
         run: cargo build --release --workspace
