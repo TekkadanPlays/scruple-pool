@@ -19,9 +19,9 @@ jobs:
     name: Build Linux x86_64 (.tar.gz)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev
       - name: Build release binaries
         run: cargo build --release --workspace
       - name: Package archive
@@ -33,7 +33,7 @@ jobs:
           cp target/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-x86_64/" 2>/dev/null || true
           cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-x86_64/"
           tar -C staging -czf "dist/scruple-pool-${TAG}-linux-x86_64.tar.gz" "scruple-pool-${TAG}-linux-x86_64"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: release-linux-x86_64
           path: dist/*
@@ -42,14 +42,14 @@ jobs:
     name: Build Raspberry Pi / Linux ARM64 (.tar.gz)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
       - name: Install ARM64 cross-compilers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build pkg-config
       - name: Patch randomx-rs for ARM64
         run: |
           cargo fetch
@@ -74,32 +74,42 @@ jobs:
           cp target/aarch64-unknown-linux-gnu/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-aarch64-raspi/" 2>/dev/null || true
           cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-aarch64-raspi/"
           tar -C staging -czf "dist/scruple-pool-${TAG}-linux-aarch64-raspi.tar.gz" "scruple-pool-${TAG}-linux-aarch64-raspi"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: release-linux-arm64
           path: dist/*
 
   build-windows-x86_64:
-    name: Build Windows x86_64 (.zip)
-    runs-on: windows-latest
+    name: Build Windows x86_64 (.zip) via MinGW
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binaries
-        run: cargo build --release --workspace
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW-w64 & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 ninja-build cmake
+      - name: Cross-compile Windows release binaries
+        run: |
+          RUSTFLAGS="-C target-cpu=x86-64-v3 -C linker=x86_64-w64-mingw32-gcc \
+            -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lwinpthread \
+            -C link-arg=-Wl,-Bdynamic -C link-arg=-ladvapi32 \
+            -C link-arg=-Wl,--start-group -C link-arg=-lmingwthrd -C link-arg=-lmingw32 \
+            -C link-arg=-lgcc -C link-arg=-lgcc_eh -C link-arg=-lmingwex -C link-arg=-lmsvcrt \
+            -C link-arg=-Wl,--end-group -C link-arg=-lkernel32" \
+            cargo build --release --workspace --target x86_64-pc-windows-gnu
       - name: Package archive
-        shell: pwsh
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          $pkg = "scruple-pool-$env:TAG-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "dist", "staging\$pkg" | Out-Null
-          Copy-Item "target\release\scruple-pool.exe" "staging\$pkg\"
-          if (Test-Path "target\release\scruple-stratum-bridge.exe") { Copy-Item "target\release\scruple-stratum-bridge.exe" "staging\$pkg\" }
-          Copy-Item "LICENSE", "README.md" "staging\$pkg\"
-          Compress-Archive -Path "staging\$pkg" -DestinationPath "dist\$pkg.zip" -Force
-      - uses: actions/upload-artifact@v4
+          mkdir -p dist "staging/scruple-pool-${TAG}-windows-x86_64"
+          cp target/x86_64-pc-windows-gnu/release/scruple-pool.exe "staging/scruple-pool-${TAG}-windows-x86_64/"
+          cp target/x86_64-pc-windows-gnu/release/scruple-stratum-bridge.exe "staging/scruple-pool-${TAG}-windows-x86_64/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-windows-x86_64/"
+          (cd staging && zip -r "../dist/scruple-pool-${TAG}-windows-x86_64.zip" "scruple-pool-${TAG}-windows-x86_64")
+      - uses: actions/upload-artifact@v5
         with:
           name: release-windows-x86_64
           path: dist/*
@@ -109,7 +119,7 @@ jobs:
     needs: [build-linux-x86_64, build-linux-arm64, build-windows-x86_64]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: release-*
           path: release-files
