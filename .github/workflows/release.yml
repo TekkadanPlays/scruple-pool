@@ -1,0 +1,126 @@
+name: Release scruple-pool Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64 (.tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package archive
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/scruple-pool-${TAG}-linux-x86_64"
+          cp target/release/scruple-pool "staging/scruple-pool-${TAG}-linux-x86_64/"
+          cp target/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-x86_64/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-x86_64/"
+          tar -C staging -czf "dist/scruple-pool-${TAG}-linux-x86_64.tar.gz" "scruple-pool-${TAG}-linux-x86_64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-linux-arm64:
+    name: Build Raspberry Pi / Linux ARM64 (.tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install ARM64 cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build
+      - name: Patch randomx-rs for ARM64
+        run: |
+          cargo fetch
+          if ls ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* 1> /dev/null 2>&1; then
+            cp -r ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* /tmp/randomx-rs-arm64
+            sed -i 's/"native"/"armv8-a+crypto"/g' /tmp/randomx-rs-arm64/build.rs
+            printf '\n[patch.crates-io]\nrandomx-rs = { path = "/tmp/randomx-rs-arm64" }\n' >> Cargo.toml
+          fi
+      - name: Cross-compile release binaries for aarch64
+        run: |
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+          export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          cargo build --release --workspace --offline --target aarch64-unknown-linux-gnu
+      - name: Package archive
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/scruple-pool-${TAG}-linux-aarch64-raspi"
+          cp target/aarch64-unknown-linux-gnu/release/scruple-pool "staging/scruple-pool-${TAG}-linux-aarch64-raspi/"
+          cp target/aarch64-unknown-linux-gnu/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-aarch64-raspi/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-aarch64-raspi/"
+          tar -C staging -czf "dist/scruple-pool-${TAG}-linux-aarch64-raspi.tar.gz" "scruple-pool-${TAG}-linux-aarch64-raspi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist/*
+
+  build-windows-x86_64:
+    name: Build Windows x86_64 (.zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package archive
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $pkg = "scruple-pool-$env:TAG-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist", "staging\$pkg" | Out-Null
+          Copy-Item "target\release\scruple-pool.exe" "staging\$pkg\"
+          if (Test-Path "target\release\scruple-stratum-bridge.exe") { Copy-Item "target\release\scruple-stratum-bridge.exe" "staging\$pkg\" }
+          Copy-Item "LICENSE", "README.md" "staging\$pkg\"
+          Compress-Archive -Path "staging\$pkg" -DestinationPath "dist\$pkg.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-x86_64, build-linux-arm64, build-windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "scruple-pool ${{ github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: release-files/*
