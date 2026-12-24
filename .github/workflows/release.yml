@@ -22,6 +22,13 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev
+      - name: Patch scruple source to official scruple-money/scruple
+        run: |
+          cat << 'PATCH' >> Cargo.toml
+
+          [patch."https://github.com/TekkadanPlays/scruple.git"]
+          scruple = { git = "https://github.com", branch = "master" }
+          PATCH
       - name: Build release binaries
         run: cargo build --release --workspace
       - name: Package archive
@@ -50,8 +57,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build pkg-config
-      - name: Patch randomx-rs for ARM64
+      - name: Patch scruple and randomx-rs for ARM64
         run: |
+          cat << 'PATCH' >> Cargo.toml
+
+          [patch."https://github.com/TekkadanPlays/scruple.git"]
+          scruple = { git = "https://github.com", branch = "master" }
+          PATCH
           cargo fetch
           if ls ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* 1> /dev/null 2>&1; then
             cp -r ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* /tmp/randomx-rs-arm64
@@ -91,6 +103,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mingw-w64 ninja-build cmake
+      - name: Patch scruple source to official scruple-money/scruple
+        run: |
+          cat << 'PATCH' >> Cargo.toml
+
+          [patch."https://github.com/TekkadanPlays/scruple.git"]
+          scruple = { git = "https://github.com", branch = "master" }
+          PATCH
       - name: Cross-compile Windows release binaries
         run: |
           RUSTFLAGS="-C target-cpu=x86-64-v3 -C linker=x86_64-w64-mingw32-gcc \
