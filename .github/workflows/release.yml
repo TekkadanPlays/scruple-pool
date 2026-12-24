@@ -1,0 +1,136 @@
+name: Release scruple-pool Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64 (.tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package archive
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/scruple-pool-${TAG}-linux-x86_64"
+          cp target/release/scruple-pool "staging/scruple-pool-${TAG}-linux-x86_64/"
+          cp target/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-x86_64/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-x86_64/"
+          tar -C staging -czf "dist/scruple-pool-${TAG}-linux-x86_64.tar.gz" "scruple-pool-${TAG}-linux-x86_64"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-linux-arm64:
+    name: Build Raspberry Pi / Linux ARM64 (.tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install ARM64 cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake ninja-build pkg-config
+      - name: Patch randomx-rs for ARM64
+        run: |
+          cargo fetch
+          if ls ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* 1> /dev/null 2>&1; then
+            cp -r ~/.cargo/registry/src/index.crates.io-*/randomx-rs-* /tmp/randomx-rs-arm64
+            sed -i 's/"native"/"armv8-a+crypto"/g' /tmp/randomx-rs-arm64/build.rs
+            printf '\n[patch.crates-io]\nrandomx-rs = { path = "/tmp/randomx-rs-arm64" }\n' >> Cargo.toml
+          fi
+      - name: Cross-compile release binaries for aarch64
+        run: |
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+          export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          cargo build --release --workspace --offline --target aarch64-unknown-linux-gnu
+      - name: Package archive
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/scruple-pool-${TAG}-linux-aarch64-raspi"
+          cp target/aarch64-unknown-linux-gnu/release/scruple-pool "staging/scruple-pool-${TAG}-linux-aarch64-raspi/"
+          cp target/aarch64-unknown-linux-gnu/release/scruple-stratum-bridge "staging/scruple-pool-${TAG}-linux-aarch64-raspi/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-linux-aarch64-raspi/"
+          tar -C staging -czf "dist/scruple-pool-${TAG}-linux-aarch64-raspi.tar.gz" "scruple-pool-${TAG}-linux-aarch64-raspi"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-linux-arm64
+          path: dist/*
+
+  build-windows-x86_64:
+    name: Build Windows x86_64 (.zip) via MinGW
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW-w64 & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 ninja-build cmake
+      - name: Cross-compile Windows release binaries
+        run: |
+          RUSTFLAGS="-C target-cpu=x86-64-v3 -C linker=x86_64-w64-mingw32-gcc \
+            -C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-lwinpthread \
+            -C link-arg=-Wl,-Bdynamic -C link-arg=-ladvapi32 \
+            -C link-arg=-Wl,--start-group -C link-arg=-lmingwthrd -C link-arg=-lmingw32 \
+            -C link-arg=-lgcc -C link-arg=-lgcc_eh -C link-arg=-lmingwex -C link-arg=-lmsvcrt \
+            -C link-arg=-Wl,--end-group -C link-arg=-lkernel32" \
+            cargo build --release --workspace --target x86_64-pc-windows-gnu
+      - name: Package archive
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/scruple-pool-${TAG}-windows-x86_64"
+          cp target/x86_64-pc-windows-gnu/release/scruple-pool.exe "staging/scruple-pool-${TAG}-windows-x86_64/"
+          cp target/x86_64-pc-windows-gnu/release/scruple-stratum-bridge.exe "staging/scruple-pool-${TAG}-windows-x86_64/" 2>/dev/null || true
+          cp LICENSE README.md "staging/scruple-pool-${TAG}-windows-x86_64/"
+          (cd staging && zip -r "../dist/scruple-pool-${TAG}-windows-x86_64.zip" "scruple-pool-${TAG}-windows-x86_64")
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-windows-x86_64
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-x86_64, build-linux-arm64, build-windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "scruple-pool ${{ github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: release-files/*
